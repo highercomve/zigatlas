@@ -100,13 +100,6 @@ pub const Config = struct {
         return best;
     }
 
-    pub fn hasModuleName(cfg: Config, name: []const u8) bool {
-        for (cfg.modules) |m| {
-            if (std.mem.eql(u8, m.name, name)) return true;
-        }
-        return false;
-    }
-
     pub fn hasExternalModule(cfg: Config, name: []const u8) bool {
         for (cfg.external_modules) |m| {
             if (std.mem.eql(u8, m, name)) return true;
