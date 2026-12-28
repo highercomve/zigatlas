@@ -45,6 +45,17 @@ counts as one when its name or type contains `arena` (or is a
 is `b.allocator` or `step.owner.allocator` (a `std.Build`, going by the names),
 or when `Options.arenas` (`--arena NAME`) lists its name.
 
+A function that takes a plain `Allocator` is judged by its callers: if every
+one passes an arena, directly or through other functions, it gets no
+`missing_errdefer`. One caller with something else, or one zigatlas can't
+resolve, keeps the finding. When the arena enters where no caller is visible (a
+handler called by a framework, a function pointer), name it there, and
+everything it calls follows:
+
+```zig
+.arenas = &.{ "scratch", "src/handlers.zig:gpa" }, // everywhere; only in that file
+```
+
 ## Use it in a project
 
 Add the dependency (this writes the URL and hash into `build.zig.zon`):
@@ -150,11 +161,12 @@ levels deep are reported, not parsed. Requires Zig 0.16 (it parses with 0.16's
 parser, so removed syntax such as `usingnamespace` shows as a parse error).
 
 The memory findings look at one function at a time and stay quiet when they
-can't tell. They don't know a plain `Allocator` parameter is an arena unless its
-name says so, don't follow a value once it has a second name or was passed to a
-function they don't know, and don't cover allocations assigned straight to a
-field or inside a struct literal, or the bodies of `test` blocks. An
-`errdefer if (owned) ...` counts as cleanup, whatever its condition, and a
+can't tell. Only the callers in the scanned roots count, so a library whose own
+code always passes an arena gets no `missing_errdefer` there, though its users
+may pass another allocator. They don't follow a value once it has a second name
+or was passed to a function they don't know, and don't cover allocations
+assigned straight to a field or inside a struct literal, or the bodies of `test`
+blocks. An `errdefer if (owned) ...` counts as cleanup, whatever its condition, and a
 `@cmpxchg` as handing the memory over, also when it fails. A method of the value
 itself (`x.linkInto(&list)`) is only taken for a release by its name (`deinit`,
 `release`, ...); mute the line if it is one under another name. No memory

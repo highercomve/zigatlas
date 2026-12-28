@@ -28,7 +28,7 @@ pub fn build(b: *std.Build) void {
         .layers = &.{
             .{ .name = "cli", .paths = &.{"src/main.zig"}, .thin = true },
             .{ .name = "render", .paths = &.{"src/render.zig"} },
-            .{ .name = "analysis", .paths = &.{ "src/checks.zig", "src/clones.zig" } },
+            .{ .name = "analysis", .paths = &.{ "src/arenas.zig", "src/checks.zig", "src/clones.zig" } },
             .{ .name = "scan", .paths = &.{ "src/scan.zig", "src/memory.zig", "src/walk.zig" } },
             .{ .name = "base", .paths = &.{ "src/config.zig", "src/model.zig" } },
         },
@@ -99,7 +99,9 @@ pub const Options = struct {
     /// Extra `@import` names, on top of the ones found in the build graph.
     modules: []const Module = &.{},
     /// Names of allocators that are arenas though their name doesn't say so
-    /// (`tmp`, `scratch`): memory from them needs no `errdefer`.
+    /// (`tmp`, `scratch`): memory from them needs no `errdefer`. With a path,
+    /// `src/commands.zig:gpa`, only the ones in that file or directory. What a
+    /// function gets from its callers follows from theirs.
     arenas: []const []const u8 = &.{},
     /// Output directory under the install prefix (zig-out by default).
     output: []const u8 = "atlas",

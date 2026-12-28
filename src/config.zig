@@ -39,7 +39,8 @@ pub const Config = struct {
     /// `@import("name")` targets that are project files.
     modules: []const Module = &.{},
     /// Names of allocators that are arenas though their name doesn't say so:
-    /// memory from them needs no `errdefer`.
+    /// memory from them needs no `errdefer`. `path:name` is only the `name`s
+    /// in that file or directory.
     arenas: []const []const u8 = &.{},
     out_dir: []const u8 = "zig-out/atlas",
     min_clone_tokens: u32 = 60,
@@ -72,6 +73,19 @@ pub const Config = struct {
             }
         }
         return best;
+    }
+
+    /// The names in `arenas` that count in the file `path`.
+    pub fn arenasIn(cfg: Config, arena: Allocator, path: []const u8) ![]const []const u8 {
+        var names: std.ArrayList([]const u8) = .empty;
+        for (cfg.arenas) |entry| {
+            const colon = std.mem.lastIndexOfScalar(u8, entry, ':') orelse {
+                try names.append(arena, entry);
+                continue;
+            };
+            if (pathHasPrefix(path, entry[0..colon])) try names.append(arena, entry[colon + 1 ..]);
+        }
+        return names.items;
     }
 
     /// The file `@import(name)` means inside `importer`: the module with the
@@ -128,7 +142,7 @@ pub const usage = std.fmt.comptimePrint(
     \\  --thin NAME              mark a layer as a thin front end
     \\  --forbid FROM:TO[:WHY]   forbid imports from a layer/path to another
     \\  --module NAME=PATH[@DIR] resolve @import("NAME") (inside DIR) to a project file
-    \\  --arena NAME             an allocator with this name is an arena (repeatable)
+    \\  --arena [PATH:]NAME      an allocator with this name (in PATH) is an arena (repeatable)
     \\  --out DIR                output directory (default: {s})
     \\  --min-clone-tokens N     shortest duplicated fragment reported ({d})
     \\  --min-fn-tokens N        smallest function compared as a whole ({d})
@@ -223,7 +237,9 @@ fn parseOption(arena: Allocator, cwd: []const u8, cfg: *Config, lists: *Lists, a
     } else if (std.mem.eql(u8, arg, "--thin")) {
         try lists.thin.append(arena, value);
     } else if (std.mem.eql(u8, arg, "--arena")) {
-        try lists.arenas.append(arena, value);
+        const colon = std.mem.lastIndexOfScalar(u8, value, ':') orelse return lists.arenas.append(arena, value);
+        const path = try normalizePath(arena, cwd, value[0..colon]);
+        try lists.arenas.append(arena, try std.fmt.allocPrint(arena, "{s}:{s}", .{ path, value[colon + 1 ..] }));
     } else if (std.mem.eql(u8, arg, "--forbid")) {
         var it = std.mem.splitScalar(u8, value, ':');
         const from = it.next() orelse "";
@@ -290,10 +306,15 @@ test "parse layers, rules and thresholds" {
         "--layer",                "fs=src/fs", "--layer",  "net=/proj/src/net,src/dht",
         "--thin",                 "cli",       "--forbid", "fs:net:go through cluster",
         "--max-params",           "4",         "--check",  "--module",
-        "pkg=./src/root.zig@app", "--arena",   "scratch",
+        "pkg=./src/root.zig@app", "--arena",   "scratch",  "--arena",
+        "./src/cli:gpa",
     }, "/proj");
     try std.testing.expectEqualStrings("src", cfg.roots[0]);
     try std.testing.expectEqualStrings(".", cfg.usage_roots[0]);
+    var arenas_buf: [512]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&arenas_buf);
+    try std.testing.expectEqual(@as(usize, 1), (try cfg.arenasIn(fixed.allocator(), "src/client.zig")).len);
+    try std.testing.expectEqualStrings("gpa", (try cfg.arenasIn(fixed.allocator(), "src/cli/main.zig"))[1]);
     try std.testing.expectEqual(@as(usize, 3), cfg.layers.len);
     try std.testing.expectEqualStrings("src/net", cfg.layers[2].paths[0]);
     try std.testing.expect(cfg.layers[0].thin);

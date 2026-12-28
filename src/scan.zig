@@ -57,6 +57,45 @@ pub const MemoryLead = struct {
     release: []const u8,
     /// See `memory.Lead`.
     storing: bool,
+    /// The function in `Builder.functions`, and which of its parameters the
+    /// allocator is, if it is one.
+    function: u32,
+    param: ?u32,
+};
+
+/// A call in a function's body, for arenas.zig.
+pub const CallSite = struct {
+    /// The function it is in.
+    caller: u32,
+    /// The callee as written (`f`, `Type.f`, `self.list.f`); `?.f` when
+    /// there is more than names in front.
+    path: []const u8,
+    /// `file.zig:path` for a callee found through an import of the project.
+    target: ?[]const u8 = null,
+    /// It is std's.
+    is_std: bool = false,
+    /// Called on a variable (`list.f`), which is the function's first argument.
+    on_value: bool = false,
+    args: []const memory.Origin,
+};
+
+/// A name that may be a function used as a value (`.run = f`, `Type.f`):
+/// nobody knows who calls that one.
+pub const ValueUse = struct {
+    file: []const u8,
+    /// As in `CallSite`.
+    path: []const u8,
+    target: ?[]const u8 = null,
+};
+
+/// The calls of the functions with one name, outside tests.
+pub const FnUse = struct {
+    /// How often `name(` is written.
+    called: u32 = 0,
+    /// How many of those are `call_sites` (or have no arguments).
+    seen: u32 = 0,
+    /// Every one is a getter for an arena.
+    returns_arena: ?bool = null,
 };
 
 /// Collects every scanned file into shared lists.
@@ -70,6 +109,11 @@ pub const Builder = struct {
     bodies: std.ArrayList(Body) = .empty,
     memory_leads: std.ArrayList(MemoryLead) = .empty,
     names: Names = .{},
+    call_sites: std.ArrayList(CallSite) = .empty,
+    fn_uses: std.StringHashMapUnmanaged(FnUse) = .empty,
+    value_uses: std.ArrayList(ValueUse) = .empty,
+    /// Files passed on as a value (`run(commands)`).
+    value_files: std.StringHashMapUnmanaged(void) = .empty,
     /// File-scope import aliases of each file, to follow re-exports.
     exports: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(Alias)) = .empty,
 
@@ -156,6 +200,25 @@ pub const Builder = struct {
         }
     }
 
+    /// Follows a call's target through re-exports, also of the function itself
+    /// (`pub const f = impl.f;`).
+    pub fn resolveTarget(b: *Builder, call: []const u8) ![]const u8 {
+        var target = try b.resolveCall(call);
+        for (0..max_reexport_hops) |_| {
+            const colon = std.mem.indexOfScalar(u8, target, ':').?;
+            const exports = b.exports.get(target[0..colon]) orelse break;
+            const alias = exports.get(target[colon + 1 ..]) orelse break;
+            if (!alias.is_project or alias.member.len == 0) break;
+            target = try b.resolveCall(try std.fmt.allocPrint(b.arena, "{s}:{s}", .{ alias.file, alias.member }));
+        }
+        return target;
+    }
+
+    fn fnUse(b: *Builder, name: []const u8) !*FnUse {
+        const gop = try b.fn_uses.getOrPutValue(b.arena, name, .{});
+        return gop.value_ptr;
+    }
+
     fn resolveCall(b: *Builder, call: []const u8) ![]const u8 {
         const colon = std.mem.indexOfScalar(u8, call, ':') orelse return call;
         var file = call[0..colon];
@@ -216,6 +279,16 @@ const FileScan = struct {
     file_aliases: std.StringHashMapUnmanaged(Alias) = .empty,
     /// Names declared at file scope; clone hashes keep them.
     file_names: std.StringHashMapUnmanaged(void) = .empty,
+    /// Where a function's bare name means it: the tokens of its container.
+    fn_scopes: std.StringHashMapUnmanaged(std.ArrayList([2]TokenIndex)) = .empty,
+    /// Aliases of any scope.
+    alias_names: std.StringHashMapUnmanaged(void) = .empty,
+    /// Last tokens of `const f = other.f;`, which is no use of `f`.
+    alias_ends: std.AutoHashMapUnmanaged(TokenIndex, void) = .empty,
+    /// Constants that are `std.testing.allocator`.
+    testing_names: std.ArrayList([]const u8) = .empty,
+    /// `Config.arenas` for this file.
+    arenas: []const []const u8 = &.{},
     pending: std.ArrayList(PendingFn) = .empty,
     vars: std.ArrayList(PendingVar) = .empty,
     imports: std.ArrayList(model.Import) = .empty,
@@ -234,6 +307,7 @@ const FileScan = struct {
         try s.resolveAliases();
         std.mem.sort([2]TokenIndex, s.test_ranges.items, {}, rangeLess);
         try s.collectImports();
+        s.arenas = try b.cfg.arenasIn(s.tmp, s.path);
         for (s.pending.items) |p| try s.addFunction(p);
         try s.countIdents();
         try b.exports.put(b.arena, s.path, s.file_aliases);
@@ -274,11 +348,17 @@ const FileScan = struct {
     // ---- declarations -------------------------------------------------
 
     fn walkMembers(s: *FileScan, members: []const Node.Index, owner: []const u8, allowed: ?[]const u8, depth: u32) Allocator.Error!void {
-        if (depth > max_container_depth) return;
+        if (depth > max_container_depth or members.len == 0) return;
         const tree = s.tree;
+        const scope: [2]TokenIndex = .{ tree.firstToken(members[0]), tree.lastToken(members[members.len - 1]) };
         for (members) |member| {
             switch (tree.nodeTag(member)) {
-                .fn_decl => try s.fnDecl(member, owner, allowed, depth),
+                .fn_decl => {
+                    const name = identName(tree, tree.nodeMainToken(member) + 1);
+                    const gop = try s.fn_scopes.getOrPutValue(s.tmp, name, .empty);
+                    try gop.value_ptr.append(s.tmp, scope);
+                    try s.fnDecl(member, owner, allowed, depth);
+                },
                 .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => try s.externFn(member, owner, allowed),
                 .test_decl => {
                     s.tests += 1;
@@ -322,6 +402,7 @@ const FileScan = struct {
             // Constants and imports keep their name in clone hashes; type
             // names don't, so the same logic on two types still matches.
             if (owner.len == 0) try s.file_names.put(s.tmp, name, {});
+            if (memory.isTestingAllocator(tree, init_node)) try s.testing_names.append(s.tmp, name);
             // Maybe an alias; resolved once every declaration is known.
             try s.vars.append(s.tmp, .{ .node = node, .owner = owner });
             return;
@@ -388,6 +469,8 @@ const FileScan = struct {
                 const name = identName(tree, decl.ast.mut_token + 1);
                 try s.aliases.put(s.tmp, try scopedKey(s.tmp, v.owner, name), alias);
                 if (v.owner.len == 0) try s.file_aliases.put(s.b.arena, try s.b.arena.dupe(u8, name), alias);
+                if (alias.is_project) try s.alias_names.put(s.tmp, name, {});
+                if (std.mem.eql(u8, name, lastName(alias.member))) try s.alias_ends.put(s.tmp, tree.lastToken(decl.ast.init_node.unwrap().?), {});
                 v.done = true;
                 changed = true;
             }
@@ -538,17 +621,68 @@ const FileScan = struct {
             .allowed = p.allowed,
         });
         try s.addBody(index, body_first, body_last, p.exclude);
-        if (p.allowed == null and tree.errors.len == 0) try s.addMemoryLeads(proto, body, s.b.functions.items[index]);
+        if (tree.errors.len > 0) return;
+
+        var found: memory.Result = .{};
+        try memory.scanFunction(s.tmp, tree, proto, body, .{
+            .arenas = s.arenas,
+            .testing = s.testing_names.items,
+            .is_main = p.owner.len == 0 and std.mem.eql(u8, name, "main"),
+        }, &found);
+        const use = try s.b.fnUse(s.b.functions.items[index].name);
+        use.returns_arena = found.returns_arena and (use.returns_arena orelse true);
+        try s.addCallSites(found.calls.items, index, proto, body);
+        if (p.allowed == null) try s.addMemoryLeads(found.leads.items, index);
     }
 
-    fn addMemoryLeads(s: *FileScan, proto: Ast.full.FnProto, body: Node.Index, function: model.Function) !void {
+    fn addCallSites(s: *FileScan, found: []const memory.Call, caller: u32, proto: Ast.full.FnProto, body: Node.Index) !void {
+        if (found.len == 0) return;
+        const tree = s.tree;
         const arena = s.b.arena;
-        var leads: std.ArrayList(memory.Lead) = .empty;
-        try memory.scanFunction(s.tmp, s.tree, proto, body, .{
-            .arenas = s.b.cfg.arenas,
-            .is_main = function.owner.len == 0 and std.mem.eql(u8, function.name, "main"),
-        }, &leads);
-        for (leads.items) |lead| {
+        const owner = s.b.functions.items[caller].owner;
+        var locals = try s.localAliases(proto, owner, tree.firstToken(body), tree.lastToken(body));
+        defer locals.deinit(s.tmp);
+        for (found) |call| {
+            const args = try arena.dupe(memory.Origin, call.args);
+            for (args) |*arg| switch (arg.*) {
+                .getter => |*name| name.* = try arena.dupe(u8, name.*),
+                else => {},
+            };
+            const last = tree.lastToken(call.callee);
+            if (tree.tokenTag(last) != .identifier) continue;
+            const name = identName(tree, last);
+            (try s.b.fnUse(try arena.dupe(u8, name))).seen += 1;
+            var site: CallSite = .{ .caller = caller, .path = try std.fmt.allocPrint(arena, "?.{s}", .{name}), .args = args };
+            if (try s.namePath(tree.firstToken(call.callee), last)) |path| {
+                site.path = path;
+                const root = identName(tree, tree.firstToken(call.callee));
+                const alias = if (locals.get(root)) |local| local else s.lookup(owner, root);
+                if (alias) |a| {
+                    const member = if (path.len == root.len) "" else path[root.len + 1 ..];
+                    site.is_std = !a.is_project and std.mem.eql(u8, a.file, "std");
+                    if (a.is_project) site.target = try targetId(arena, a, member);
+                } else site.on_value = path.len > root.len and !std.ascii.isUpper(root[0]);
+            }
+            try s.b.call_sites.append(arena, site);
+        }
+    }
+
+    /// `a.b.c` when these tokens are just that.
+    fn namePath(s: *FileScan, first: TokenIndex, last: TokenIndex) !?[]const u8 {
+        var out: std.ArrayList(u8) = .empty;
+        var t = first;
+        while (t <= last) : (t += 1) {
+            const tag: std.zig.Token.Tag = if ((t - first) % 2 == 0) .identifier else .period;
+            if (s.tree.tokenTag(t) != tag) return null;
+            try out.appendSlice(s.b.arena, if (tag == .period) "." else identName(s.tree, t));
+        }
+        return out.items;
+    }
+
+    fn addMemoryLeads(s: *FileScan, leads: []const memory.Lead, index: u32) !void {
+        const arena = s.b.arena;
+        const function = s.b.functions.items[index];
+        for (leads) |lead| {
             const line = s.lineOf(lead.at);
             if (s.allowAt(line) != null) continue;
             try s.b.memory_leads.append(arena, .{
@@ -561,6 +695,8 @@ const FileScan = struct {
                 .allocator = try cleanText(arena, lead.allocator, field_type_max),
                 .release = lead.release,
                 .storing = lead.storing,
+                .function = index,
+                .param = lead.param,
             });
         }
     }
@@ -751,7 +887,77 @@ const FileScan = struct {
             const prev: std.zig.Token.Tag = if (i > 0) tags[i - 1] else .invalid;
             const next: std.zig.Token.Tag = if (i + 1 < tags.len) tags[i + 1] else .eof;
             try s.b.noteIdent(identName(tree, @intCast(i)), prev, next);
+            if (!s.inTest(@intCast(i))) try s.noteFnUse(@intCast(i), prev, next);
         }
+    }
+
+    /// Counts a call by name, or records that a function is used as a value.
+    fn noteFnUse(s: *FileScan, t: TokenIndex, prev: std.zig.Token.Tag, next: std.zig.Token.Tag) !void {
+        const tree = s.tree;
+        const name = identName(tree, t);
+        if (prev == .keyword_fn or prev == .keyword_const or prev == .keyword_var) return;
+        if (next == .l_paren) {
+            // Calls without arguments are not in `call_sites`: they pass nothing.
+            if (tree.tokenTag(t + 2) != .r_paren) (try s.b.fnUse(name)).called += 1;
+            return;
+        }
+        // A field or parameter `name: T`, a namespace `name.x`.
+        if (next == .colon or next == .period or s.alias_ends.contains(t)) return;
+        if (prev == .period) {
+            return s.noteMemberUse(t);
+        }
+        if (s.fn_scopes.get(name)) |scopes| {
+            for (scopes.items) |scope| if (t >= scope[0] and t <= scope[1]) break try s.addValueUse(name, null);
+        }
+        if (s.lookup("", name)) |alias| if (alias.is_project) {
+            // `_ = module;` only makes the compiler look at it.
+            const discarded = prev == .equal and std.mem.eql(u8, tree.tokenSlice(t - 2), "_");
+            if (alias.member.len > 0) {
+                try s.addValueUse(name, try targetId(s.b.arena, alias, ""));
+            } else if (!discarded) try s.b.value_files.put(s.b.arena, alias.file, {});
+        };
+    }
+
+    /// `module.f`, `Type.f` and `@import("x.zig").f`; what a variable has under
+    /// a name is a field.
+    fn noteMemberUse(s: *FileScan, t: TokenIndex) !void {
+        const tree = s.tree;
+        const name = identName(tree, t);
+        switch (tree.tokenTag(t - 2)) {
+            .identifier => {},
+            // `@import("x.zig").f`, `@This().f`
+            .r_paren => {
+                const named = tree.tokenTag(t - 3) == .string_literal and (try s.resolveImport(stringValue(tree.tokenSlice(t - 3)))).is_project;
+                const this = tree.tokenTag(t - 3) == .l_paren and tree.tokenTag(t - 4) == .builtin;
+                return if (named or this) s.addValueUse(try std.fmt.allocPrint(s.b.arena, "?.{s}", .{name}), null);
+            },
+            else => return,
+        }
+        var first = t;
+        while (first >= 2 and tree.tokenTag(first - 1) == .period and tree.tokenTag(first - 2) == .identifier) first -= 2;
+        // `f().x.name`
+        if (tree.tokenTag(first - 1) == .period) return;
+        const root = identName(tree, first);
+        const path = (try s.namePath(first, t)).?;
+        if (s.lookup("", root)) |alias| {
+            if (alias.is_project) return s.addValueUse(path, try targetId(s.b.arena, alias, path[root.len + 1 ..]));
+            // Another package knows nothing of this one.
+            return;
+        }
+        const base = identName(tree, t - 2);
+        const is_type = base.len > 0 and std.ascii.isUpper(base[0]);
+        // An alias of an inner scope could be anything.
+        if (s.alias_names.contains(root) or s.importsAs(root)) return s.addValueUse(try std.fmt.allocPrint(s.b.arena, "?.{s}", .{name}), null);
+        if (is_type) try s.addValueUse(path, null);
+    }
+
+    fn addValueUse(s: *FileScan, path: []const u8, target: ?[]const u8) !void {
+        try s.b.value_uses.append(s.b.arena, .{ .file = s.path, .path = path, .target = target });
+    }
+
+    fn importsAs(s: *FileScan, name: []const u8) bool {
+        for (s.imports.items) |import| if (std.mem.eql(u8, import.alias, name)) return true;
+        return false;
     }
 
     // ---- comments and annotations ---------------------------------------
@@ -876,6 +1082,17 @@ fn returnedContainer(tree: *const Ast, fn_node: Node.Index) ?Node.Index {
         if (tree.fullContainerDecl(&cbuf, operand) != null) return operand;
     }
     return null;
+}
+
+/// `file.zig:member.rest` for what `rest` names in an alias.
+fn targetId(arena: Allocator, alias: Alias, rest: []const u8) ![]const u8 {
+    const dot = if (alias.member.len > 0 and rest.len > 0) "." else "";
+    return std.fmt.allocPrint(arena, "{s}:{s}{s}{s}", .{ alias.file, alias.member, dot, rest });
+}
+
+/// `c` of `a.b.c`
+pub fn lastName(path: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, path, '.')) |dot| path[dot + 1 ..] else path;
 }
 
 fn countParams(tree: *const Ast, proto: Ast.full.FnProto) u32 {

@@ -13,6 +13,7 @@ const config = @import("config.zig");
 const scan = @import("scan.zig");
 const memory = @import("memory.zig");
 const clones = @import("clones.zig");
+const arenas = @import("arenas.zig");
 const checks = @import("checks.zig");
 const render = @import("render.zig");
 
@@ -73,7 +74,7 @@ fn buildAtlas(arena: Allocator, io: Io, cfg: *const config.Config) !model.Atlas 
 
     try b.resolveCalls();
     try checks.run(arena, cfg, b.files.items, b.functions.items, b.containers.items, &b.names, &b.findings);
-    try checks.memoryLeads(arena, b.memory_leads.items, &b.findings);
+    try checks.memoryLeads(arena, try arenas.withoutArenas(&b), &b.findings);
     try clones.detect(arena, cfg, b.bodies.items, b.functions.items, &b.findings);
     checks.sortFindings(b.findings.items);
 
@@ -188,6 +189,7 @@ test {
     _ = scan;
     _ = memory;
     _ = clones;
+    _ = arenas;
     _ = checks;
     _ = render;
 }
