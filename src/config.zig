@@ -42,6 +42,9 @@ pub const Config = struct {
     /// `@import("name")` targets from dependencies outside the project, so
     /// they are not reported as unresolved project imports.
     external_modules: []const []const u8 = &.{},
+    /// Names of allocators that are arenas though their name doesn't say so:
+    /// memory from them needs no `errdefer`.
+    arenas: []const []const u8 = &.{},
     out_dir: []const u8 = "zig-out/atlas",
     min_clone_tokens: u32 = 60,
     min_fn_tokens: u32 = 40,
@@ -173,6 +176,7 @@ pub fn sanitized(arena: Allocator, cfg: *const Config) !Config {
     }
     out.modules = modules;
     out.external_modules = try sanitizeStrings(arena, cfg.external_modules);
+    out.arenas = try sanitizeStrings(arena, cfg.arenas);
     return out;
 }
 
@@ -198,6 +202,7 @@ pub const usage = std.fmt.comptimePrint(
     \\  --module NAME=PATH       resolve @import("NAME") to a project file
     \\  --module-scope DIR       scope the preceding --module to DIR (or a root file)
     \\  --external-module NAME   @import("NAME") comes from a dependency, not the project
+    \\  --arena NAME             an allocator with this name is an arena (repeatable)
     \\  --out DIR                output directory (default: {s})
     \\  --min-clone-tokens N     shortest duplicated fragment reported ({d})
     \\  --min-fn-tokens N        smallest function compared as a whole ({d})
@@ -223,6 +228,7 @@ const Lists = struct {
     modules: std.ArrayList(Module) = .empty,
     external_modules: std.ArrayList([]const u8) = .empty,
     thin: std.ArrayList([]const u8) = .empty,
+    arenas: std.ArrayList([]const u8) = .empty,
 };
 
 /// Parses the arguments; every path is normalised against `cwd`.
@@ -267,6 +273,7 @@ pub fn parse(arena: Allocator, args: []const []const u8, cwd: []const u8) ParseE
     cfg.forbid = lists.forbid.items;
     cfg.modules = lists.modules.items;
     cfg.external_modules = lists.external_modules.items;
+    cfg.arenas = lists.arenas.items;
     for (cfg.forbid) |rule| {
         try checkSelector(cfg, rule.from);
         try checkSelector(cfg, rule.to);
@@ -291,6 +298,8 @@ fn parseOption(arena: Allocator, cwd: []const u8, cfg: *Config, lists: *Lists, a
         try lists.layers.append(arena, .{ .name = value[0..eq], .paths = paths.items });
     } else if (std.mem.eql(u8, arg, "--thin")) {
         try lists.thin.append(arena, value);
+    } else if (std.mem.eql(u8, arg, "--arena")) {
+        try lists.arenas.append(arena, value);
     } else if (std.mem.eql(u8, arg, "--forbid")) {
         var it = std.mem.splitScalar(u8, value, ':');
         const from = it.next() orelse "";
@@ -378,7 +387,8 @@ test "parse layers, rules and thresholds" {
         "--layer",            "fs=src/fs",      "--layer",  "net=/proj/src/net,src/dht",
         "--thin",             "cli",            "--forbid", "fs:net:go through cluster",
         "--max-params",       "4",              "--check",  "--module",
-        "pkg=./src/root.zig", "--module-scope", "app",
+        "pkg=./src/root.zig", "--module-scope", "app",      "--arena",
+        "scratch",
     }, "/proj");
     try std.testing.expectEqualStrings("src", cfg.roots[0]);
     try std.testing.expectEqualStrings(".", cfg.usage_roots[0]);
@@ -387,6 +397,7 @@ test "parse layers, rules and thresholds" {
     try std.testing.expect(cfg.layers[0].thin);
     try std.testing.expectEqualStrings("go through cluster", cfg.forbid[0].reason);
     try std.testing.expectEqual(@as(u32, 4), cfg.max_params);
+    try std.testing.expectEqualStrings("scratch", cfg.arenas[0]);
     try std.testing.expectEqual(Severity.@"error", cfg.check.?);
     try std.testing.expectEqualStrings("net", cfg.layerOf("src/dht/kad.zig").?);
     try std.testing.expectEqualStrings("cli", cfg.layerOf("src/main.zig").?);

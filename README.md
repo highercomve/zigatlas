@@ -33,8 +33,18 @@ in comments set layers and mute findings you have accepted.
 | `long_function`, `complex_function`, `many_params`, `large_file` | Hotspots over the thresholds. Generic types (`fn List(T) type { return struct {...} }`) are measured as types: their methods one by one, with calls charged to the methods, not the generic function |
 | `unused_pub` | A public function whose name appears nowhere else in the project. Uses are counted from expressions only: declarations, type positions, field names, designators, parameter names and enum tags are not uses, so reflected types must be handed around as values or marked with `@atlas allow`. Every `.zig` file under the usage roots counts (tests, tools), not only the scan roots; under the default root `.`, `testdata/`, `vendor/`, `third_party/` and `deps/` are skipped. `export`/`extern` functions, module roots and std hook names (`format`, `jsonStringify`, `hash`, `eql`, …) are skipped |
 | `unresolved_import` | A non-std `@import("name")` that resolves to no project file, usually a missing `--module` mapping or a dependency not declared external. Mute with `@atlas allow` or declare it with `--module`/`--external-module` |
+| `missing_errdefer` | `const x = try gpa.alloc(...)` (also `create`, `dupe`, `allocPrint`, ...), and a later `try` or `return error.X` can leave before `x` is freed, returned, stored or handed to another function |
+| `returns_freed` | `return x` where a `defer` of the same or an enclosing block frees `x` (`free`, `destroy`, `deinit`), or `list.items` of an `ArrayList` it frees |
+| `returns_stack_memory` | A returned pointer or slice into a local `var`, directly, through a `const` slice or through `bufPrint` |
 | `parse_error` | A file that doesn't parse, at the first error's line. An unreadable scanned file is also an error finding (the note names the filesystem error) |
 | `unknown_layer` | An `@atlas layer` annotation naming a layer the configuration doesn't have |
+
+The three memory findings are warnings, so `--check` alone doesn't fail on
+them; `--check warn` does. Memory from an arena is never reported: an allocator
+counts as one when its name or type contains `arena` (or is a
+`FixedBufferAllocator`), when it was made from one in the same function, when it
+is `b.allocator` or `step.owner.allocator` (a `std.Build`, going by the names),
+or when `Options.arenas` (`--arena NAME`) lists its name.
 
 ## Use it in a project
 
@@ -86,6 +96,11 @@ zig build atlas               # write zig-out/atlas
 zig build atlas -- --check    # also fail when error findings exist (CI gate)
 zig build atlas -- --check warn
 ```
+
+A package can offer the step to its own users, whose build doesn't know
+zigatlas: resolve it there and call `zigatlas.addAtlasStepFrom(b, dependency,
+options)`. Ask for the dependency with `.optimize = .ReleaseSafe`; the default is
+a slow Debug build.
 
 `@import` names are taken from the build graph: public modules
 (`b.addModule`) everywhere, each module's imports (`addImport`, on
@@ -149,8 +164,9 @@ Only leading `//!` file-header tokens set the file's layer or `allow`; a
 nested container's `//!` comment or a line inside a string does not. `@atlas
 allow` goes on the line of the declaration or import, or in the comment block
 directly above it. In the `//!` header it mutes the file's `large_file`
-finding. Parse errors and unreadable files can't be muted; `unresolved_import`
-can be muted with `@atlas allow` on the import line.
+finding. A memory finding is also muted by an `@atlas allow` on or above the
+line it points at. Parse errors and unreadable files can't be muted;
+`unresolved_import` can be muted with `@atlas allow` on the import line.
 
 ## Run it directly
 
@@ -179,6 +195,18 @@ parsing runs with a large dedicated stack so deep yet valid input is accepted.
 Works with Zig 0.16.0,
 0.17.0 and master; it parses with the compiler's `std.zig.Ast` of the
 installed version.
+
+The memory findings look at one function at a time and stay quiet when they
+can't tell. They don't know a plain `Allocator` parameter is an arena unless its
+name says so, don't follow a value once it has a second name or was passed to a
+function they don't know, and don't cover allocations assigned straight to a
+field or inside a struct literal, or the bodies of `test` blocks. An
+`errdefer if (owned) ...` counts as cleanup, whatever its condition, and a
+`@cmpxchg` as handing the memory over, also when it fails. A method of the value
+itself (`x.linkInto(&list)`) is only taken for a release by its name (`deinit`,
+`release`, ...); mute the line if it is one under another name. No memory
+finding is not proof of no memory bug: keep testing with
+`std.testing.allocator` and `std.testing.checkAllAllocationFailures`.
 
 ## Develop
 

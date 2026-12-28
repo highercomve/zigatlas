@@ -48,6 +48,34 @@ pub fn run(
     try c.duplicateShapes(containers);
 }
 
+/// Turns what the scan noticed about memory into findings. They are leads from
+/// syntax alone, so none is an error.
+pub fn memoryLeads(arena: Allocator, leads: []const scan.MemoryLead, findings: *std.ArrayList(model.Finding)) !void {
+    for (leads) |lead| {
+        const locations = try arena.alloc(model.Location, 2);
+        locations[0] = .{ .file = lead.file, .line = lead.line, .symbol = lead.symbol };
+        locations[1] = .{ .file = lead.file, .line = lead.other_line };
+        const message = switch (lead.kind) {
+            // Never "add an errdefer" and no more: one that is still active
+            // after somebody else frees the memory frees it twice.
+            .missing_errdefer => if (lead.storing)
+                try std.fmt.allocPrint(arena, "`{s}` leaks if the call on line {d} fails, which only takes it over on success; free it when that call fails, or, for a container, make room first and add it with the `AssumeCapacity` call. An `errdefer` still active after that call would free it twice", .{ lead.name, lead.other_line })
+            else
+                try std.fmt.allocPrint(arena, "`{s}` leaks if line {d} returns an error: nothing has freed it or taken it over by then. Free it on that path, e.g. `errdefer {s}.{s}({s});`, but not twice: the `errdefer` must replace other frees and go out of scope before anything else owns `{s}`. If the allocator is an arena, `@atlas allow` it", .{ lead.name, lead.other_line, lead.allocator, lead.release, lead.name, lead.name }),
+            .returns_freed => try std.fmt.allocPrint(arena, "`{s}` is returned, but the `defer` on line {d} frees it first; return a copy, or free it only on errors", .{ lead.name, lead.other_line }),
+            .returns_stack_memory => try std.fmt.allocPrint(arena, "the returned value points into `{s}`, a local variable (line {d}) that is gone after the return; allocate it, or let the caller pass the buffer", .{ lead.name, lead.other_line }),
+        };
+        try findings.append(arena, .{
+            .kind = switch (lead.kind) {
+                inline else => |kind| @field(model.FindingKind, @tagName(kind)),
+            },
+            .severity = .warn,
+            .message = message,
+            .locations = locations,
+        });
+    }
+}
+
 /// Most severe first, then by kind, then the biggest groups, then by place.
 /// The renderers group consecutive findings, so they rely on this order.
 pub fn sortFindings(findings: []model.Finding) void {
@@ -843,6 +871,70 @@ test "hotspots: over the limits is reported, an allowed function is not" {
     try std.testing.expectEqual(@as(usize, 1), countKind(findings, .complex_function));
     try std.testing.expectEqual(@as(usize, 1), countKind(findings, .long_function));
     try std.testing.expectEqual(@as(usize, 1), countKind(findings, .large_file));
+}
+
+test "memory leads become warnings with both places, unless allowed" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg: Config = .{ .arenas = &.{"tmp_alloc"} };
+    var b = scan.Builder.init(arena, &cfg);
+    try b.addFile("a.zig",
+        \\fn pair(gpa: Allocator) !void {
+        \\    const x = try gpa.create(T);
+        \\    try x.start();
+        \\}
+        \\fn line(gpa: Allocator) !void {
+        \\    // @atlas allow: callers pass an arena
+        \\    const x = try gpa.create(T);
+        \\    try x.start();
+        \\}
+        \\// @atlas allow: callers pass an arena
+        \\fn whole(gpa: Allocator) !void {
+        \\    const x = try gpa.create(T);
+        \\    try x.start();
+        \\}
+        \\fn configured(tmp_alloc: Allocator) !void {
+        \\    const x = try tmp_alloc.create(T);
+        \\    try x.start();
+        \\}
+    );
+    try memoryLeads(arena, b.memory_leads.items, &b.findings);
+    try std.testing.expectEqual(@as(usize, 1), b.findings.items.len);
+    const f = b.findings.items[0];
+    try std.testing.expectEqual(model.FindingKind.missing_errdefer, f.kind);
+    try std.testing.expectEqual(model.Severity.warn, f.severity);
+    try std.testing.expectEqual(@as(u32, 2), f.locations[0].line);
+    try std.testing.expectEqual(@as(u32, 3), f.locations[1].line);
+    try std.testing.expectEqualStrings("a.zig:pair", f.locations[0].symbol);
+    try std.testing.expect(std.mem.indexOf(u8, f.message, "errdefer gpa.destroy(x);") != null);
+}
+
+test "a failing append is not answered with an errdefer to add" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var b = scan.Builder.init(arena, &.{});
+    try b.addFile("a.zig",
+        \\fn keep(gpa: Allocator, list: *List) !void {
+        \\    const x = try gpa.create(T);
+        \\    try list.append(gpa, x);
+        \\}
+        \\const Worker = struct {
+        \\    fn main(gpa: Allocator) !void {
+        \\        const x = try gpa.create(T);
+        \\        try x.start();
+        \\    }
+        \\};
+    );
+    try memoryLeads(arena, b.memory_leads.items, &b.findings);
+    try std.testing.expectEqual(@as(usize, 2), b.findings.items.len);
+    // Functions come out in source order, types first.
+    for (b.findings.items) |f| {
+        const storing = std.mem.eql(u8, f.locations[0].symbol, "a.zig:keep");
+        try std.testing.expectEqual(storing, std.mem.indexOf(u8, f.message, "AssumeCapacity") != null);
+        try std.testing.expectEqual(!storing, std.mem.indexOf(u8, f.message, "errdefer gpa.destroy(x);") != null);
+    }
 }
 
 test "parse errors are reported at their line" {
