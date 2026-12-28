@@ -7,6 +7,21 @@ const std = @import("std");
 /// atlas.json format version.
 pub const schema_version = 1;
 
+/// Enum <-> backing integer conversions. Avoids `@intFromEnum`/`@enumFromInt`
+/// because Zig 0.17's formatter rewrites them to builtins 0.16 does not have.
+/// Enums in Zig have the layout of their backing integer, so these are lossless.
+pub fn enumToInt(e: anytype) @typeInfo(@TypeOf(e)).@"enum".tag_type {
+    const Backing = @typeInfo(@TypeOf(e)).@"enum".tag_type;
+    return @as(*const Backing, @ptrCast(&e)).*;
+}
+
+pub fn enumFromInt(comptime T: type, value: anytype) T {
+    const Backing = @typeInfo(T).@"enum".tag_type;
+    var out: T = undefined;
+    @as(*Backing, @ptrCast(&out)).* = @intCast(value);
+    return out;
+}
+
 pub const Atlas = struct {
     schema: u32 = schema_version,
     /// The layers the run checked, top to bottom.
@@ -147,7 +162,7 @@ pub const Severity = enum {
     @"error",
 
     pub fn rank(s: Severity) u8 {
-        return @intFromEnum(s);
+        return enumToInt(s);
     }
 };
 
@@ -181,6 +196,8 @@ pub const FindingKind = enum {
     large_file,
     /// A public function whose name appears nowhere else in the project.
     unused_pub,
+    /// A non-standard `@import("name")` the configuration does not resolve to a project file.
+    unresolved_import,
     /// An allocation that an error can leak before it is freed or handed over.
     missing_errdefer,
     /// A returned value that a `defer` in the same function frees.
@@ -205,3 +222,191 @@ pub const Finding = struct {
     message: []const u8,
     locations: []Location,
 };
+
+/// Replaces invalid UTF-8 bytes with `?`, keeping valid text as it is. Used
+/// at the output boundary so every string in atlas.json and api.md is valid
+/// UTF-8, including paths and source identifiers.
+pub fn sanitizeText(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    if (std.unicode.utf8ValidateSlice(text)) return text;
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        const len: usize = std.unicode.utf8ByteSequenceLength(text[i]) catch 0;
+        const valid = len > 0 and i + len <= text.len and (std.unicode.utf8Decode(text[i .. i + len]) catch null) != null;
+        if (valid) {
+            try out.appendSlice(arena, text[i .. i + len]);
+            i += len;
+        } else {
+            try out.append(arena, '?');
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
+/// Deep copy of an atlas with every string sanitised to valid UTF-8.
+pub fn sanitizeAtlas(arena: std.mem.Allocator, atlas: Atlas) !Atlas {
+    const layers = try arena.alloc(Layer, atlas.layers.len);
+    for (atlas.layers, 0..) |layer, i| {
+        const paths = try arena.alloc([]const u8, layer.paths.len);
+        for (layer.paths, 0..) |path, j| paths[j] = try sanitizeText(arena, path);
+        layers[i] = .{
+            .name = try sanitizeText(arena, layer.name),
+            .paths = paths,
+            .thin = layer.thin,
+        };
+    }
+
+    const files = try arena.alloc(File, atlas.files.len);
+    for (atlas.files, 0..) |file, i| {
+        var out = file;
+        out.path = try sanitizeText(arena, file.path);
+        out.dir = try sanitizeText(arena, file.dir);
+        out.layer = if (file.layer) |layer| try sanitizeText(arena, layer) else null;
+        out.doc = try sanitizeText(arena, file.doc);
+        out.parse_note = try sanitizeText(arena, file.parse_note);
+        out.allowed = if (file.allowed) |reason| try sanitizeText(arena, reason) else null;
+        const imports = try arena.alloc(Import, file.imports.len);
+        for (file.imports, 0..) |imp, j| {
+            imports[j] = .{
+                .alias = try sanitizeText(arena, imp.alias),
+                .target = try sanitizeText(arena, imp.target),
+                .resolved = if (imp.resolved) |resolved| try sanitizeText(arena, resolved) else null,
+                .line = imp.line,
+                .allowed = if (imp.allowed) |reason| try sanitizeText(arena, reason) else null,
+            };
+        }
+        out.imports = imports;
+        files[i] = out;
+    }
+
+    const functions = try arena.alloc(Function, atlas.functions.len);
+    for (atlas.functions, 0..) |fun, i| {
+        var out = fun;
+        out.id = try sanitizeText(arena, fun.id);
+        out.name = try sanitizeText(arena, fun.name);
+        out.owner = try sanitizeText(arena, fun.owner);
+        out.file = try sanitizeText(arena, fun.file);
+        out.signature = try sanitizeText(arena, fun.signature);
+        out.doc = try sanitizeText(arena, fun.doc);
+        out.allowed = if (fun.allowed) |reason| try sanitizeText(arena, reason) else null;
+        const calls = try arena.alloc([]const u8, fun.calls.len);
+        for (fun.calls, 0..) |call, j| calls[j] = try sanitizeText(arena, call);
+        out.calls = calls;
+        functions[i] = out;
+    }
+
+    const containers = try arena.alloc(Container, atlas.containers.len);
+    for (atlas.containers, 0..) |ct, i| {
+        var out = ct;
+        out.id = try sanitizeText(arena, ct.id);
+        out.name = try sanitizeText(arena, ct.name);
+        out.kind = try sanitizeText(arena, ct.kind);
+        out.file = try sanitizeText(arena, ct.file);
+        out.doc = try sanitizeText(arena, ct.doc);
+        out.allowed = if (ct.allowed) |reason| try sanitizeText(arena, reason) else null;
+        const fields = try arena.alloc(Field, ct.fields.len);
+        for (ct.fields, 0..) |field, j| {
+            fields[j] = .{
+                .name = try sanitizeText(arena, field.name),
+                .type = try sanitizeText(arena, field.type),
+            };
+        }
+        out.fields = fields;
+        containers[i] = out;
+    }
+
+    const findings = try arena.alloc(Finding, atlas.findings.len);
+    for (atlas.findings, 0..) |finding, i| {
+        const locs = try arena.alloc(Location, finding.locations.len);
+        for (finding.locations, 0..) |loc, j| {
+            locs[j] = .{
+                .file = try sanitizeText(arena, loc.file),
+                .line = loc.line,
+                .end_line = loc.end_line,
+                .symbol = try sanitizeText(arena, loc.symbol),
+            };
+        }
+        findings[i] = .{
+            .kind = finding.kind,
+            .severity = finding.severity,
+            .message = try sanitizeText(arena, finding.message),
+            .locations = locs,
+        };
+    }
+
+    return .{
+        .schema = atlas.schema,
+        .layers = layers,
+        .files = files,
+        .functions = functions,
+        .containers = containers,
+        .findings = findings,
+        .stats = atlas.stats,
+    };
+}
+
+test "sanitizeText replaces invalid UTF-8 and keeps valid text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("caf? ok", try sanitizeText(a, "caf\xe9 ok"));
+    try std.testing.expectEqualStrings("café", try sanitizeText(a, "café"));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(try sanitizeText(a, "na\xefve \xff")));
+}
+
+test "sanitizeAtlas sanitises every source-derived string" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const bad = "na\xefve";
+    const imports = [_]Import{.{ .alias = bad, .target = bad, .resolved = bad, .line = 1, .allowed = bad }};
+    const files = [_]File{.{ .path = bad, .dir = bad, .layer = bad, .doc = bad, .parse_note = bad, .imports = @constCast(&imports), .allowed = bad }};
+    const calls = [_][]const u8{bad};
+    const functions = [_]Function{.{
+        .id = bad,
+        .name = bad,
+        .owner = bad,
+        .file = bad,
+        .line = 1,
+        .end_line = 1,
+        .lines = 1,
+        .params = 0,
+        .complexity = 1,
+        .depth = 0,
+        .is_pub = false,
+        .signature = bad,
+        .doc = bad,
+        .calls = @constCast(&calls),
+        .allowed = bad,
+    }};
+    const fields = [_]Field{.{ .name = bad, .type = bad }};
+    const containers = [_]Container{.{
+        .id = bad,
+        .name = bad,
+        .kind = bad,
+        .file = bad,
+        .line = 1,
+        .is_pub = false,
+        .doc = bad,
+        .fields = @constCast(&fields),
+        .allowed = bad,
+    }};
+    const locations = [_]Location{.{ .file = bad, .line = 1, .symbol = bad }};
+    const findings = [_]Finding{.{ .kind = .unused_pub, .severity = .info, .message = bad, .locations = @constCast(&locations) }};
+    const clean = try sanitizeAtlas(a, .{
+        .files = @constCast(&files),
+        .functions = @constCast(&functions),
+        .containers = @constCast(&containers),
+        .findings = @constCast(&findings),
+        .stats = .{},
+    });
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.files[0].path));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.files[0].imports[0].target));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.files[0].allowed.?));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.functions[0].calls[0]));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.functions[0].signature));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.containers[0].fields[0].name));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.findings[0].message));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.findings[0].locations[0].file));
+}

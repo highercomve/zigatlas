@@ -122,6 +122,14 @@ const Freed = struct {
     }
 };
 
+/// Ordered map of locals: `block` snapshots `count` and shrinks back to it
+/// when the scope closes, so it must keep insertion order. The std alias for
+/// the unmanaged string array hash map moved after 0.17.
+const Locals = if (@hasDecl(std, "StringArrayHashMapUnmanaged"))
+    std.StringArrayHashMapUnmanaged
+else
+    std.array_hash_map.String;
+
 /// Walks a whole body, keeping the locals and `defer`s of the open scopes. Zig
 /// has no shadowing, so a name means one thing while its scope is open.
 const Function = struct {
@@ -130,7 +138,7 @@ const Function = struct {
     options: Options,
     out: *std.ArrayList(Lead),
     is_inline: bool,
-    locals: std.StringArrayHashMapUnmanaged(Local) = .empty,
+    locals: Locals(Local) = .empty,
     freed: std.ArrayList(Freed) = .empty,
     depth: u32 = 0,
 
@@ -186,7 +194,7 @@ const Function = struct {
         if (decl.ast.type_node.unwrap()) |t| return tree.fullArrayType(t) != null;
         var init = decl.ast.init_node.unwrap() orelse return false;
         // `[_]u8{0} ** 64`
-        if (tree.nodeTag(init) == .array_mult) init = tree.nodeData(init).node_and_node[0];
+        if (walk.isArrayMult(tree, init)) init = tree.nodeData(init).node_and_node[0];
         var buf: [2]Node.Index = undefined;
         const array = tree.fullArrayInit(&buf, init) orelse return false;
         const type_node = array.ast.type_expr.unwrap() orelse return false;
@@ -231,7 +239,7 @@ const Function = struct {
     // ---- arenas and allocators ----------------------------------------
 
     fn isArenaName(f: *Function, name: []const u8) bool {
-        if (std.ascii.indexOfIgnoreCase(name, "arena") != null) return true;
+        if (std.ascii.findIgnoreCase(name, "arena") != null) return true;
         return std.mem.eql(u8, name, "FixedBufferAllocator") or isOneOf(name, f.options.arenas);
     }
 
@@ -298,7 +306,7 @@ const Function = struct {
                 return std.mem.eql(u8, calledName(tree, call), "allocator");
             },
         };
-        if (std.ascii.indexOfIgnoreCase(name, "alloc") != null or std.ascii.indexOfIgnoreCase(name, "gpa") != null) return true;
+        if (std.ascii.findIgnoreCase(name, "alloc") != null or std.ascii.findIgnoreCase(name, "gpa") != null) return true;
         if (tree.nodeTag(node) != .identifier) return false;
         return if (f.locals.get(name)) |local| local.allocator else false;
     }
@@ -419,6 +427,14 @@ const Function = struct {
     }
 };
 
+/// The operands when `node` is `x ** y` or `x ++ y`, whose node tags moved
+/// between Zig versions (see `walk.isArrayMult` and `walk.isConcat`); following
+/// either side shows the memory is still held.
+fn heldByParts(tree: *const Ast, node: Node.Index) ?[2]Node.Index {
+    if (walk.isArrayMult(tree, node) or walk.isConcat(tree, node)) return tree.nodeData(node).node_and_node;
+    return null;
+}
+
 /// Follows one allocation through the statements after it, in evaluation
 /// order, to the first way out of the function that leaks it.
 const Tracker = struct {
@@ -473,6 +489,12 @@ const Tracker = struct {
         const tree = t.tree;
         const data = tree.nodeData(node);
         const token = tree.nodeMainToken(node);
+        // `x ** y` and `x ++ y` still hold the memory; their node tags moved
+        // between Zig versions (see `heldByParts`).
+        if (heldByParts(tree, node)) |parts| {
+            const left = try t.eval(parts[0]);
+            return try t.eval(parts[1]) or left;
+        }
         switch (tree.nodeTag(node)) {
             .identifier => return std.mem.eql(u8, tree.getNodeSource(node), t.name),
             .grouped_expression, .unwrap_optional => return t.eval(data.node_and_token[0]),
@@ -512,8 +534,9 @@ const Tracker = struct {
                 if (try t.eval(data.node_and_node[1]) and !discard) t.move();
                 return false;
             },
-            // `x ++ y`, or a pointer packed with a tag, still holds it.
-            .array_cat, .array_mult, .bit_or, .bit_xor, .add, .sub => {
+            // A pointer packed with a tag, or a tag-carrying variant, still
+            // holds it.
+            .bit_or, .bit_xor, .add, .sub => {
                 const left = try t.eval(data.node_and_node[0]);
                 return try t.eval(data.node_and_node[1]) or left;
             },
@@ -914,7 +937,7 @@ fn expectLeads(expected: []const []const u8, body: []const u8) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const source = try std.fmt.allocPrintSentinel(arena, "fn f(gpa: Allocator, ally: std.mem.Allocator, fixed: *std.heap.FixedBufferAllocator, list: *List, input: []const u8) !void {{\n{s}\n}}", .{body}, 0);
-    const tree = try Ast.parse(arena, source, .zig);
+    const tree = try walk.parseAst(arena, source);
     try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
     var buf: [1]Node.Index = undefined;
     const node = tree.rootDecls()[0];
@@ -1013,7 +1036,7 @@ test "missing_errdefer: freed, handed over or arena memory is not reported" {
         // The copy holds the pointer.
         "const x = try gpa.create(T); q.nodes = gpa.dupe(*T, &.{x}) catch |err| { gpa.destroy(x); return err; }; try check();",
         "const x = try gpa.create(T); q.list.appendSlice(gpa, &.{x}) catch |err| { gpa.destroy(x); return err; }; try check();",
-        "const x = try gpa.create(T); q.table = [_]*T{x} ** 4; try check();",
+        "const x = try gpa.create(T); q.table = [_]*T{ x, x, x, x }; try check();",
         "const x = try gpa.create(T); if (list.append(gpa, x)) |_| {} else |e| { gpa.destroy(x); return e; } try check();",
         // This `append` may be one that can't fail.
         "const x = try gpa.create(T); return queue.append(x);",
@@ -1080,7 +1103,8 @@ test "returns_stack_memory: pointers into a local var are reported, values are n
     const dangling = [_][]const u8{
         "var x: [16]u8 = undefined; return &x;",
         "var x: [16]u8 = undefined; return x[0..4];",
-        "var x = [_]u8{0} ** 16; return &x[2];",
+        "var x = [_]u8{ 0, 0 }; return &x[1];",
+        "var x: [16]u8 = undefined; return &x[2];",
         "var x: Thing = .{}; return &x;",
         "var x: [16]u8 = undefined; const s = x[0..4]; return s;",
         "var x: [16]u8 = undefined; return std.fmt.bufPrint(&x, \"{d}\", .{1});",
@@ -1111,10 +1135,10 @@ test "main and inline functions" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const tree = try Ast.parse(arena,
+    const tree = try walk.parseAst(arena,
         \\pub fn main() !void { const x = try gpa.alloc(u8, 4); try check(); gpa.free(x); }
         \\inline fn frame() []u8 { var x: [4]u8 = undefined; return &x; }
-    , .zig);
+    );
     var leads: std.ArrayList(Lead) = .empty;
     for (tree.rootDecls()) |node| {
         var buf: [1]Node.Index = undefined;
@@ -1123,14 +1147,32 @@ test "main and inline functions" {
     try std.testing.expectEqual(@as(usize, 0), leads.items.len);
 }
 
+fn repeatText(arena: Allocator, text: []const u8, count: usize) ![]const u8 {
+    const out = try arena.alloc(u8, text.len * count);
+    for (0..count) |i| @memcpy(out[i * text.len ..][0..text.len], text);
+    return out;
+}
+
 test "long chains don't overflow the stack" {
     // The parser takes these in a loop, so nothing before us bounds them.
-    try expectLeads(&.{}, "const x = a" ++ " catch a" ** 20_000 ++ "; return a" ++ " catch a" ** 20_000 ++ ";");
-    try expectLeads(&.{}, "const x = try gpa.alloc(u8, 4); y = a" ++ " ++ a" ** 20_000 ++ "; try check(); return x;");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catches = try repeatText(arena, " catch a", 20_000);
+    try expectLeads(&.{}, try std.fmt.allocPrint(arena, "const x = a{s}; return a{s};", .{ catches, catches }));
+    const adds = try repeatText(arena, " ++ a", 20_000);
+    try expectLeads(&.{}, try std.fmt.allocPrint(arena, "const x = try gpa.alloc(u8, 4); y = a{s}; try check(); return x;", .{adds}));
 }
 
 test "nested literals are followed once per level" {
     // Following a part twice would take 2^40 steps here.
-    try expectLeads(&.{"missing_errdefer x"}, "const x = try gpa.create(T); _ = gpa.dupe(*T, " ++ "&.{ y, gpa.dupe(*T, " ** 40 ++ "z" ++ ") }" ** 40 ++ "); try check(); return x;");
-    try expectLeads(&.{"missing_errdefer x"}, "const x = try gpa.create(T); " ++ "for ([_]u8{ b: { " ** 40 ++ "g();" ++ " break :b 1; } }) |_| {}" ** 40 ++ " try check(); return x;");
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const prefix = try repeatText(arena, "&.{ y, gpa.dupe(*T, ", 40);
+    const suffix = try repeatText(arena, ") }", 40);
+    try expectLeads(&.{"missing_errdefer x"}, try std.fmt.allocPrint(arena, "const x = try gpa.create(T); _ = gpa.dupe(*T, {s}z{s}); try check(); return x;", .{ prefix, suffix }));
+    const loop_prefix = try repeatText(arena, "for ([_]u8{ b: { ", 40);
+    const loop_suffix = try repeatText(arena, " break :b 1; } }) |_| {}", 40);
+    try expectLeads(&.{"missing_errdefer x"}, try std.fmt.allocPrint(arena, "const x = try gpa.create(T); {s}g();{s} try check(); return x;", .{ loop_prefix, loop_suffix }));
 }

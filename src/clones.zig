@@ -20,8 +20,6 @@ const min_same_name_tokens = 20;
 /// Bodies at least this similar (Jaccard of token bigrams) count as the same
 /// job done twice when the functions also share a name.
 const same_name_similarity = 0.5;
-/// Matches between the same two places closer than this many tokens are one match.
-const merge_gap = 4;
 /// Rolling hash base for token windows.
 const window_base: u64 = 1_000_003;
 
@@ -54,7 +52,7 @@ fn wholeFunctions(
     const group = try arena.alloc(u32, bodies.len);
     @memset(group, 0);
 
-    var by_hash: std.AutoArrayHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
+    var by_hash: std.array_hash_map.Auto(u64, std.ArrayList(u32)) = .empty;
     for (bodies, 0..) |body, i| {
         if (body.hashes.len < cfg.min_fn_tokens) continue;
         if (functions[body.function].allowed != null) continue;
@@ -162,7 +160,7 @@ fn findMatches(arena: Allocator, k: u32, bodies: []const Body, group: []const u3
         if (bucket.len < 2 or bucket.len > max_bucket) continue;
         for (bucket, 0..) |wa, x| {
             for (bucket[x + 1 ..]) |wb| {
-                if (try pairMatch(bodies, group, windows, bucket, k, wa.pos, wb.pos)) |m| try matches.append(arena, m);
+                if (try pairMatch(bodies, group, windows, k, wa.pos, wb.pos)) |m| try matches.append(arena, m);
             }
         }
     }
@@ -170,7 +168,7 @@ fn findMatches(arena: Allocator, k: u32, bodies: []const Body, group: []const u3
     return matches.items;
 }
 
-fn pairMatch(bodies: []const Body, group: []const u32, windows: []const Window, bucket: []const Window, k: u32, pa: Pos, pb: Pos) !?Match {
+fn pairMatch(bodies: []const Body, group: []const u32, windows: []const Window, k: u32, pa: Pos, pb: Pos) !?Match {
     const a = bodies[pa.body].hashes;
     const b = bodies[pb.body].hashes;
     if (pa.body != pb.body and group[pa.body] != 0 and group[pa.body] == group[pb.body]) {
@@ -187,22 +185,43 @@ fn pairMatch(bodies: []const Body, group: []const u32, windows: []const Window, 
 
     var len: u32 = k;
     while (pa.at + len < a.len and pb.at + len < b.len and a[pa.at + len] == b[pb.at + len]) len += 1;
-    if (pa.body == pb.body) {
-        // In one function, a run longer than the distance between its copies,
-        // or a start that repeats three times or more, is a repeating pattern
-        // (the rows of one if/else or switch chain), not two copies.
-        const period = @max(pa.at, pb.at) - @min(pa.at, pb.at);
-        if (len >= period or sameBodyCount(bucket, pa.body) >= 3) return null;
-    }
+    if (pa.body == pb.body and sameRegion(bodies[pa.body], pa.at, len, pb.at)) return null;
     return .{ .a = pa, .b = pb, .len = len };
 }
 
-fn sameBodyCount(bucket: []const Window, body: u32) usize {
-    var n: usize = 0;
-    for (bucket) |w| {
-        if (w.pos.body == body) n += 1;
+/// Whether both token runs are the repeating rows of if/else or switch
+/// chains: they lie inside one recorded chain, or both consist only of
+/// conditional statements. Copies of a real block are not inside conditions.
+fn sameRegion(body: Body, a_at: u32, len: u32, b_at: u32) bool {
+    const a_end = a_at + len;
+    const b_end = b_at + len;
+    for (body.regions) |r| {
+        const lo = r[0];
+        const hi = r[1] + 1;
+        if (a_at >= lo and a_end <= hi and b_at >= lo and b_end <= hi) return true;
     }
-    return n;
+    return conditionalRows(body, a_at, len) and conditionalRows(body, b_at, len);
+}
+
+/// Whether every token in the run belongs to a recorded if/switch region or
+/// separates two such statements.
+fn conditionalRows(body: Body, at: u32, len: u32) bool {
+    const end = at + len;
+    const semicolon = @as(u64, model.enumToInt(std.zig.Token.Tag.semicolon)) + 0x100;
+    const comma = @as(u64, model.enumToInt(std.zig.Token.Tag.comma)) + 0x100;
+    var pos = at;
+    var ri: usize = 0;
+    while (pos < end) {
+        while (ri < body.regions.len and body.regions[ri][1] < pos) ri += 1;
+        if (ri < body.regions.len and body.regions[ri][0] <= pos) {
+            pos = body.regions[ri][1] + 1;
+            continue;
+        }
+        const h = body.hashes[pos];
+        if (h != semicolon and h != comma) return false;
+        pos += 1;
+    }
+    return true;
 }
 
 fn windowHash(tokens: []const u64) u64 {
@@ -212,10 +231,10 @@ fn windowHash(tokens: []const u64) u64 {
 }
 
 /// One copied region between two places can match at several alignments
-/// (repeating rows shift against each other) or as runs split by a token
-/// that differs. Keeps the longest match per pair of regions: a match
-/// overlapping a kept one on both sides is dropped, and one continuing it at
-/// the same alignment, within `merge_gap` tokens, extends it.
+/// (repeating rows shift against each other). Keeps the longest match per pair
+/// of regions: a match overlapping a kept one on both sides is dropped, and
+/// one continuing it at the same alignment, with no differing token in
+/// between, extends it.
 fn mergeMatches(arena: Allocator, matches: []const Match) ![]Match {
     var kept: std.ArrayList(Match) = .empty;
     var by_pair: std.AutoHashMapUnmanaged([2]u32, std.ArrayList(usize)) = .empty;
@@ -242,13 +261,15 @@ fn mergeMatches(arena: Allocator, matches: []const Match) ![]Match {
     return kept.items;
 }
 
-/// Whether two token ranges overlap or sit within `merge_gap` of each other.
+/// Whether two token ranges overlap or touch directly. A gap means at least
+/// one differing token, so the runs are separate copies and are not bridged.
 fn near(a_at: u32, a_len: u32, b_at: u32, b_len: u32) bool {
-    return a_at <= b_at + b_len + merge_gap and b_at <= a_at + a_len + merge_gap;
+    return a_at <= b_at + b_len and b_at <= a_at + a_len;
 }
 
 /// Several copies of one fragment show up as pairs (A,B) (A,C) (B,C):
-/// report each copy set once, keyed by its first location.
+/// report each copy set once. Matches of one length form a graph over token
+/// positions; every connected set of copies is one finding.
 fn reportFragments(
     arena: Allocator,
     k: u32,
@@ -261,31 +282,92 @@ fn reportFragments(
     var reported: usize = 0;
     var i: usize = 0;
     while (i < matches.len and reported < max_fragments) {
-        const lead = matches[i];
+        const len = matches[i].len;
         var j = i;
-        var locations: std.ArrayList(model.Location) = .empty;
-        const skip = covered.contains(lead.a);
-        if (!skip) try locations.append(arena, location(bodies, functions, lead.a, lead.len));
-        while (j < matches.len and matches[j].len == lead.len and std.meta.eql(matches[j].a, lead.a)) : (j += 1) {
-            const m = matches[j];
-            if (skip or covered.contains(m.b)) continue;
-            try covered.put(arena, m.b, {});
-            try locations.append(arena, location(bodies, functions, m.b, m.len));
-        }
+        while (j < matches.len and matches[j].len == len) j += 1;
+        const group = matches[i..j];
         i = j;
-        if (locations.items.len < 2) continue;
-        // Tables and initializers repeat by nature; only report repeated logic.
-        if (controlTokens(bodies[lead.a.body].hashes[lead.a.at..][0..lead.len]) < 2) continue;
-        try covered.put(arena, lead.a, {});
-        const lines = locations.items[0].end_line - locations.items[0].line + 1;
-        try findings.append(arena, .{
-            .kind = .duplicate_fragment,
-            .severity = if (lead.len >= 2 * k) .warn else .info,
-            .message = try std.fmt.allocPrint(arena, "{d} tokens (~{d} lines) repeated in {d} places; extract a shared helper or move it to the layer that owns it", .{ lead.len, lines, locations.items.len }),
-            .locations = locations.items,
-        });
-        reported += 1;
+
+        // Union-find over the positions taking part in this length's matches.
+        var ids: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+        var positions: std.ArrayList(Pos) = .empty;
+        var parent: std.ArrayList(u32) = .empty;
+        for (group) |m| {
+            for ([_]Pos{ m.a, m.b }) |p| {
+                const key = posKey(p);
+                if (ids.contains(key)) continue;
+                const id: u32 = @intCast(positions.items.len);
+                try ids.put(arena, key, id);
+                try positions.append(arena, p);
+                try parent.append(arena, id);
+            }
+        }
+        for (group) |m| {
+            const x = find(&parent, ids.get(posKey(m.a)).?);
+            const y = find(&parent, ids.get(posKey(m.b)).?);
+            if (x != y) parent.items[y] = x;
+        }
+        // Collect each connected component, in position order.
+        var components: std.AutoHashMapUnmanaged(u32, std.ArrayList(Pos)) = .empty;
+        for (positions.items, 0..) |p, id| {
+            const root = find(&parent, @intCast(id));
+            const gop = try components.getOrPut(arena, root);
+            if (!gop.found_existing) gop.value_ptr.* = .empty;
+            try gop.value_ptr.append(arena, p);
+        }
+        var lists: std.ArrayList(std.ArrayList(Pos)) = .empty;
+        var comp_it = components.valueIterator();
+        while (comp_it.next()) |list| {
+            std.mem.sort(Pos, list.items, {}, posLess);
+            try lists.append(arena, list.*);
+        }
+        std.mem.sort(std.ArrayList(Pos), lists.items, {}, posListLess);
+        for (lists.items) |positions_list| {
+            if (reported >= max_fragments) break;
+            var locations: std.ArrayList(model.Location) = .empty;
+            var lead: ?Pos = null;
+            for (positions_list.items) |p| {
+                if (covered.contains(p)) continue;
+                if (lead == null) lead = p;
+                try locations.append(arena, location(bodies, functions, p, len));
+            }
+            if (locations.items.len < 2) continue;
+            const first = lead.?;
+            // Tables and initializers repeat by nature; only report repeated logic.
+            if (controlTokens(bodies[first.body].hashes[first.at..][0..len]) == 0) continue;
+            for (positions_list.items) |p| try covered.put(arena, p, {});
+            const lines = locations.items[0].end_line - locations.items[0].line + 1;
+            try findings.append(arena, .{
+                .kind = .duplicate_fragment,
+                .severity = if (len >= 2 * k) .warn else .info,
+                .message = try std.fmt.allocPrint(arena, "{d} tokens (~{d} lines) repeated in {d} places; extract a shared helper or move it to the layer that owns it", .{ len, lines, locations.items.len }),
+                .locations = locations.items,
+            });
+            reported += 1;
+        }
     }
+}
+
+fn posKey(p: Pos) u64 {
+    return (@as(u64, p.body) << 32) | p.at;
+}
+
+fn find(parent: *std.ArrayList(u32), start: u32) u32 {
+    var x = start;
+    while (parent.items[x] != x) {
+        parent.items[x] = parent.items[parent.items[x]];
+        x = parent.items[x];
+    }
+    return x;
+}
+
+fn posLess(_: void, a: Pos, b: Pos) bool {
+    if (a.body != b.body) return a.body < b.body;
+    return a.at < b.at;
+}
+
+fn posListLess(_: void, a: std.ArrayList(Pos), b: std.ArrayList(Pos)) bool {
+    return posLess({}, a.items[0], b.items[0]);
 }
 
 /// Control-flow keywords in a normalized token run.
@@ -294,7 +376,7 @@ fn controlTokens(hashes: []const u64) u32 {
     var n: u32 = 0;
     for (hashes) |h| {
         for (control) |tag| {
-            if (h == @as(u64, @intFromEnum(tag)) + 0x100) n += 1;
+            if (h == @as(u64, model.enumToInt(tag)) + 0x100) n += 1;
         }
     }
     return n;
@@ -309,7 +391,7 @@ fn sameName(
     group: []const u32,
     findings: *std.ArrayList(model.Finding),
 ) !void {
-    var by_name: std.StringArrayHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+    var by_name: std.array_hash_map.String(std.ArrayList(u32)) = .empty;
     for (bodies, 0..) |body, bi| {
         const f = functions[body.function];
         if (f.owner.len != 0 or body.hashes.len < min_same_name_tokens or f.allowed != null) continue;
@@ -431,7 +513,7 @@ const scan = @import("scan.zig");
 
 fn run(arena: Allocator, cfg: *const Config, files: []const [2][]const u8) ![]const model.Finding {
     var b = scan.Builder.init(arena, cfg);
-    for (files) |f| try b.addFile(f[0], try arena.dupeZ(u8, f[1]));
+    for (files) |f| try b.addFile(f[0], try arena.dupeSentinel(u8, f[1], 0));
     try detect(arena, cfg, b.bodies.items, b.functions.items, &b.findings);
     return b.findings.items;
 }
@@ -557,4 +639,103 @@ test "duplicate_fragment: one copied region is reported once, however its rows a
             "fn show(n: []const u8, b: bool) void { _ = n; _ = b; }\n",
     }});
     try std.testing.expectEqual(@as(usize, 1), count(findings, .duplicate_fragment));
+}
+
+test "duplicate_fragment: adjacent copies and three copies in one function are reported" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{ .min_clone_tokens = 20, .min_fn_tokens = 1000 };
+    const adjacent =
+        \\fn f(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32) void {
+        \\    for (0..1) |_| { a += 1; b += 2; c += 3; d += 4; e += 5; f += 6; g += 7; }
+        \\    for (0..1) |_| { a += 1; b += 2; c += 3; d += 4; e += 5; f += 6; g += 7; }
+        \\}
+    ;
+    const triple =
+        \\fn f(a: u32, b: u32, c: u32, d: u32, e: u32, f: u32, g: u32) void {
+        \\    for (0..1) |_| { a += 1; b += 2; c += 3; d += 4; e += 5; f += 6; g += 7; }
+        \\    std.debug.print("x", .{});
+        \\    for (0..1) |_| { a += 1; b += 2; c += 3; d += 4; e += 5; f += 6; g += 7; }
+        \\    std.debug.print("y", .{});
+        \\    for (0..1) |_| { a += 1; b += 2; c += 3; d += 4; e += 5; f += 6; g += 7; }
+        \\}
+    ;
+    try std.testing.expect(count(try run(arena_state.allocator(), &cfg, &.{.{ "a.zig", adjacent }}), .duplicate_fragment) >= 1);
+    try std.testing.expect(count(try run(arena_state.allocator(), &cfg, &.{.{ "a.zig", triple }}), .duplicate_fragment) >= 1);
+}
+
+test "duplicate_fragment: differing tokens between copies are not bridged or inflated" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{ .min_clone_tokens = 20, .min_fn_tokens = 1000 };
+    const findings = try run(arena_state.allocator(), &cfg, &.{.{
+        "a.zig",
+        \\fn ca(a: u32) u32 { var q: u32 = a; if (q > 9) return q; while (q < 5) q += 1; q += 2; q += 3; q += 4; q += 5; q += 6; q += 7; foo(); var q: u32 = a; if (q > 9) return q; while (q < 5) q += 1; q += 2; q += 3; q += 4; q += 5; q += 6; q += 7; return q; }
+        \\fn cb(a: u32) u32 { var q: u32 = a; if (q > 9) return q; while (q < 5) q += 1; q += 2; q += 3; q += 4; q += 5; q += 6; q += 7; bar(); var q: u32 = a; if (q > 9) return q; while (q < 5) q += 1; q += 2; q += 3; q += 4; q += 5; q += 6; q += 7; return q; }
+        \\fn foo() void {} fn bar() void {}
+    }});
+    try std.testing.expect(count(findings, .duplicate_fragment) >= 1);
+    for (findings) |f| {
+        if (f.kind != .duplicate_fragment) continue;
+        const space = std.mem.indexOfScalar(u8, f.message, ' ') orelse continue;
+        const tokens = try std.fmt.parseInt(u32, f.message[0..space], 10);
+        try std.testing.expect(tokens <= 60);
+    }
+}
+
+test "duplicate_function: container-scope helpers keep their identity" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{ .min_clone_tokens = 20, .min_fn_tokens = 10 };
+    const findings = try run(arena_state.allocator(), &cfg, &.{.{
+        "src/svc.zig",
+        \\pub const Service = struct {
+        \\    fn stepA(x: u32) u32 { return x; }
+        \\    fn stepB(x: u32) u32 { return x * 3; }
+        \\    fn writeLog(x: u32) void { _ = x; }
+        \\    fn sendPacket(x: u32) void { _ = x + 1; }
+        \\    pub fn logged(n: u32) u32 { const v = stepA(n); if (v > 1) return stepA(v + 1); writeLog(v); return v; }
+        \\    pub fn sent(n: u32) u32 { const v = stepB(n); if (v > 1) return stepB(v + 1); sendPacket(v); return v; }
+        \\};
+    }});
+    try std.testing.expectEqual(@as(usize, 0), count(findings, .duplicate_function));
+}
+
+test "duplicate_function: same-named private helpers in different files differ" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{ .min_clone_tokens = 20, .min_fn_tokens = 10 };
+    const findings = try run(arena_state.allocator(), &cfg, &.{
+        .{ "a.zig", "fn step(x: u32) u32 { return x + 1; }\nfn runA(x: u32) u32 { return step(x) + 1; }\n" },
+        .{ "b.zig", "fn step(x: u32) u32 { return x * 100 + x; }\nfn runB(x: u32) u32 { return step(x) + 1; }\n" },
+    });
+    try std.testing.expectEqual(@as(usize, 0), count(findings, .duplicate_function));
+}
+
+test "duplicate_fragment: repeated sibling if rows are not copies of each other" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{ .min_clone_tokens = 20, .min_fn_tokens = 1000 };
+    const body =
+        \\fn ca(a: u32) u32 {
+        \\    t += a; a1(); p1(); p2(); p3();
+        \\    if (a > 1) t += 1;
+        \\    if (a > 2) t += 2;
+        \\    if (a > 3) t += 3;
+        \\    if (a > 4) t += 4;
+        \\    if (a > 5) t += 5;
+        \\    return t;
+        \\}
+        \\fn a1() void {}
+        \\fn p1() void {}
+        \\fn p2() void {}
+        \\fn p3() void {}
+    ;
+    const one = try run(arena_state.allocator(), &cfg, &.{.{ "a.zig", body }});
+    try std.testing.expectEqual(@as(usize, 0), count(one, .duplicate_fragment));
+    const two = try run(arena_state.allocator(), &cfg, &.{
+        .{ "a.zig", body },
+        .{ "b.zig", "fn cb(a: u32) u32 {\n    t += a; a1(); p1(); p2(); p3();\n    if (a > 1) t += 1;\n    if (a > 2) t += 2;\n    if (a > 3) t += 3;\n    if (a > 4) t += 4;\n    if (a > 5) t += 5;\n    return t;\n}\n" },
+    });
+    try std.testing.expectEqual(@as(usize, 1), count(two, .duplicate_fragment));
 }

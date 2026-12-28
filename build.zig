@@ -67,7 +67,74 @@ fn addFixtureTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.
     missing.addArgs(&.{ "--root", "nosuch", "--check", "--out" });
     _ = missing.addOutputDirectoryArg("atlas");
     missing.expectExitCode(2);
+    missing.addCheck(.{ .expect_stderr_match = "cannot open root nosuch" });
     test_step.dependOn(&missing.step);
+
+    // Regression fixtures from the whole-project review, under
+    // testdata/cases/. Each run checks the exit code and a key line.
+    addCaseRun(b, exe, test_step, "elseif", &.{ "--root", "src", "--check" }, 0, null, "1 files, 1 functions");
+    addCaseRun(b, exe, test_step, "deep65", &.{ "--root", "src" }, 0, null, "1 files, 1 functions");
+    addCaseRun(b, exe, test_step, "utf", &.{ "--root", "src" }, 0, null, "1 files, 1 functions");
+    addCaseRun(b, exe, test_step, "frag_adj", &.{ "--root", "src", "--min-clone-tokens", "20", "--check", "info" }, 1, "duplicate_fragment: 39 tokens", null);
+    addCaseRun(b, exe, test_step, "frag_triple", &.{ "--root", "src", "--min-clone-tokens", "20", "--check", "warn" }, 1, "duplicate_fragment: 93 tokens", null);
+    addCaseRun(b, exe, test_step, "merge_inflate2", &.{ "--root", "src", "--min-clone-tokens", "20", "--check", "warn" }, 1, "duplicate_fragment: 50 tokens (~1 lines) repeated in 4 places", null);
+    addCaseRun(b, exe, test_step, "dup2", &.{ "--root", "src", "--min-clone-tokens", "20", "--check", "warn" }, 1, "duplicate_fragment: 57 tokens", null);
+    addCaseRun(b, exe, test_step, "clone_methods", &.{ "--root", "src", "--min-fn-tokens", "10", "--check", "warn" }, 0, null, null);
+    addCaseRun(b, exe, test_step, "thick2", &.{ "--root", "src", "--layer", "cli=src/cli", "--thin", "cli", "--layer", "core=src/core", "--thin-max-complexity", "3", "--check", "warn" }, 1, "thick_frontend", null);
+    addCaseRun(b, exe, test_step, "thick3", &.{ "--root", "src", "--layer", "cli=src/cli", "--thin", "cli", "--layer", "core=src/core", "--layer", "base=src/base", "--thin-max-complexity", "3", "--check", "warn" }, 1, "thick_frontend", null);
+    addCaseRun(b, exe, test_step, "thickfield", &.{ "--root", "src", "--layer", "cli=src/cli", "--thin", "cli", "--layer", "core=src/core", "--layer", "base=src/util.zig", "--thin-max-complexity", "3", "--check", "warn" }, 0, null, null);
+    addCaseRun(b, exe, test_step, "reflect_type2", &.{ "--root", "src", "--check", "info" }, 1, "Commands.never is public", null);
+    addCaseRun(b, exe, test_step, "reflect_field2", &.{ "--root", "src", "--check", "info" }, 1, "Config.never is public", null);
+    addCaseRun(b, exe, test_step, "reflect_bare", &.{ "--root", "src", "--check", "info" }, 0, null, null);
+    addCaseRun(b, exe, test_step, "usage_decl", &.{ "--root", "src", "--check", "info" }, 1, "checksum is public", null);
+    addCaseRun(b, exe, test_step, "excl", &.{ "--root", "src", "--exclude", "src/gen", "--check", "info" }, 0, null, null);
+    addCaseRun(b, exe, test_step, "excl", &.{ "--root", "src/gen/g.zig", "--exclude", "src/gen/g.zig", "--root", "src/core", "--check", "info" }, 0, null, null);
+    addCaseRun(b, exe, test_step, "hdr", &.{ "--root", "src", "--layer", "top=src/a", "--layer", "low=src/b", "--check" }, 1, "layer_violation", null);
+    addCaseRun(b, exe, test_step, "dirloop", &.{ "--root", "src", "--layer", "app=src/app", "--layer", "net=src/net", "--check", "warn" }, 1, "stay in the same one", null);
+    addCaseRun(b, exe, test_step, "dirloop_nolayer", &.{ "--root", "src", "--check", "warn" }, 1, "break the loop", null);
+    addCaseRun(b, exe, test_step, "modscope", &.{
+        "--root",         "src",
+        "--module",       "backend=src/impl_a/root.zig",
+        "--module-scope", "src/server.zig",
+        "--module",       "backend=src/impl_b/root.zig",
+        "--module-scope", "src/tool.zig",
+        "--check",
+    }, 0, null, null);
+    addCaseRun(b, exe, test_step, "modscope", &.{ "--root", "src", "--check" }, 1, "unresolved_import", null);
+    addCaseRun(b, exe, test_step, "modat", &.{ "--root", "src", "--root", "v@2/root.zig", "--module", "lib=v@2/root.zig", "--check" }, 0, null, null);
+    addCaseRun(b, exe, test_step, "enum", &.{ "--root", "src", "--check" }, 0, null, "1 files, 0 functions");
+    addCaseRun(b, exe, test_step, "alias9", &.{ "--root", "src", "--check" }, 0, null, "2 functions");
+    addCaseRun(b, exe, test_step, "gen", &.{ "--root", "src", "--check" }, 0, null, "3 functions");
+    addCaseRun(b, exe, test_step, "deps3", &.{ "--root", "src", "--check" }, 0, null, "5 files");
+    addCaseRun(b, exe, test_step, "forbid_dot", &.{ "--root", ".", "--layer", "ui=src/ui", "--layer", "core=src/core", "--forbid", "uii:core", "--check" }, 2, "names neither a layer nor a path", null);
+    addCaseRun(b, exe, test_step, "relpath", &.{ "--root", "src/../src/", "--layer", "ui=./src/ui", "--layer", "core=src/core", "--check" }, 1, "layer_violation", null);
+    addCaseRun(b, exe, test_step, "rel2/sub", &.{ "--root", "src/core", "--root", "../sub/src/ui", "--layer", "ui=../sub/src/ui", "--layer", "core=../sub/src/core", "--check" }, 1, "layer_violation", null);
+    addCaseRun(b, exe, test_step, "merge_gap2", &.{ "--root", "src", "--min-clone-tokens", "20", "--check", "warn" }, 0, null, null);
+    addCaseRun(b, exe, test_step, "reflect_field", &.{ "--root", "src", "--check", "info" }, 0, null, null);
+    addCaseRun(b, exe, test_step, "reflect_field3", &.{ "--root", "src", "--check", "info" }, 1, "unused_pub", null);
+    addCaseRun(b, exe, test_step, "extmod", &.{ "--root", "src", "--check" }, 1, "unresolved_import", null);
+    addCaseRun(b, exe, test_step, "extmod", &.{ "--root", "src", "--external-module", "oriel", "--check" }, 0, null, null);
+}
+
+fn addCaseRun(
+    b: *std.Build,
+    exe: *std.Build.Step.Compile,
+    test_step: *std.Build.Step,
+    case: []const u8,
+    args: []const []const u8,
+    exit_code: u8,
+    stderr_match: ?[]const u8,
+    stdout_match: ?[]const u8,
+) void {
+    const run = b.addRunArtifact(exe);
+    run.setCwd(b.path(b.fmt("testdata/cases/{s}", .{case})));
+    run.addArgs(args);
+    run.addArgs(&.{"--out"});
+    _ = run.addOutputDirectoryArg("atlas");
+    run.expectExitCode(exit_code);
+    if (stderr_match) |m| run.addCheck(.{ .expect_stderr_match = m });
+    if (stdout_match) |m| run.addCheck(.{ .expect_stdout_match = m });
+    test_step.dependOn(&run.step);
 }
 
 /// A layer of the architecture. Give layers top (front ends) to bottom
@@ -98,6 +165,9 @@ pub const Options = struct {
     forbid: []const Rule = &.{},
     /// Extra `@import` names, on top of the ones found in the build graph.
     modules: []const Module = &.{},
+    /// Extra external `@import` names (dependencies), on top of the ones
+    /// found in the build graph.
+    external_modules: []const []const u8 = &.{},
     /// Names of allocators that are arenas though their name doesn't say so
     /// (`tmp`, `scratch`): memory from them needs no `errdefer`.
     arenas: []const []const u8 = &.{},
@@ -136,7 +206,7 @@ fn addAtlasRun(b: *std.Build, exe: *std.Build.Step.Compile, options: Options) *s
     // Inputs are whole source trees the build system does not track.
     run.has_side_effects = true;
 
-    run.addArgs(&.{ "--name", options.name orelse std.fs.path.basename(b.build_root.path orelse ".") });
+    run.addArgs(&.{ "--name", options.name orelse buildRootName(b) });
     for (options.roots) |r| run.addArgs(&.{ "--root", r });
     for (options.usage_roots) |r| run.addArgs(&.{ "--usage-root", r });
     for (options.exclude) |e| run.addArgs(&.{ "--exclude", e });
@@ -145,11 +215,11 @@ fn addAtlasRun(b: *std.Build, exe: *std.Build.Step.Compile, options: Options) *s
         if (layer.thin) run.addArgs(&.{ "--thin", layer.name });
     }
     for (options.forbid) |r| run.addArgs(&.{ "--forbid", b.fmt("{s}:{s}:{s}", .{ r.from, r.to, r.reason }) });
-    for (options.modules) |m| run.addArgs(&.{ "--module", moduleArg(b, m.name, m.path, m.scope) });
+    for (options.modules) |m| addModuleArg(b, run, m.name, m.path, m.scope);
+    for (options.external_modules) |name| addExternalModuleArg(run, name);
     addModuleArgs(b, run);
     for (options.arenas) |name| run.addArgs(&.{ "--arena", name });
 
-    run.addArgs(&.{ "--out", b.getInstallPath(.prefix, options.output) });
     const numbers = [_]struct { []const u8, u32 }{
         .{ "--min-clone-tokens", options.min_clone_tokens },
         .{ "--min-fn-tokens", options.min_fn_tokens },
@@ -160,10 +230,26 @@ fn addAtlasRun(b: *std.Build, exe: *std.Build.Step.Compile, options: Options) *s
         .{ "--thin-max-complexity", options.thin_max_complexity },
     };
     for (numbers) |n| run.addArgs(&.{ n[0], b.fmt("{d}", .{n[1]}) });
-    if (b.args) |args| run.addArgs(args);
+    if (comptime @hasDecl(std.Build.Step.Run, "addPassthruArgs")) {
+        run.addPassthruArgs();
+    } else if (b.args) |args| run.addArgs(args);
 
     const step = b.step(options.step_name, options.step_description);
-    step.dependOn(&run.step);
+    if (comptime @hasDecl(std.Build, "getInstallPath")) {
+        run.addArgs(&.{ "--out", b.getInstallPath(.prefix, options.output) });
+        step.dependOn(&run.step);
+    } else {
+        // 0.17+: install paths resolve in the make phase, so the tool writes
+        // to a generated directory that is installed under the prefix.
+        run.addArgs(&.{"--out"});
+        const out_dir = run.addOutputDirectoryArg2(options.output, .{});
+        const install = b.addInstallDirectory(.{
+            .source_dir = out_dir,
+            .install_dir = .prefix,
+            .install_subdir = options.output,
+        });
+        step.dependOn(&install.step);
+    }
     return step;
 }
 
@@ -173,22 +259,63 @@ fn addAtlasRun(b: *std.Build, exe: *std.Build.Step.Compile, options: Options) *s
 /// on `createModule` modules and compile steps) by their import name inside
 /// the importing module's directory.
 fn addModuleArgs(b: *std.Build, run: *std.Build.Step.Run) void {
-    for (b.modules.keys(), b.modules.values()) |name, module| {
-        if (ownPath(b, module)) |path| run.addArgs(&.{ "--module", moduleArg(b, name, path, "") });
+    if (comptime @hasField(std.Build, "modules")) {
+        addModuleArgsFrom(b, run, &b.modules, &b.top_level_steps);
+    } else {
+        addModuleArgsFrom(b, run, &b.package.modules, &b.package.top_level_steps);
+    }
+    addDependencyModuleArgs(b, run);
+}
+
+/// Dependency packages (Oriel, zigward, ...) expose modules such as
+/// `oriel_app` that scanned files import but that never enter the root
+/// package's import table. They are external to this build by definition.
+fn addDependencyModuleArgs(b: *std.Build, run: *std.Build.Step.Run) void {
+    const graph = b.graph;
+    if (comptime @hasField(@TypeOf(graph.*), "package_instances")) {
+        for (graph.package_instances.values()) |dep| addDependencyModules(run, dep);
+    } else if (comptime @hasField(@TypeOf(graph.*), "dependency_cache")) {
+        if (comptime @hasDecl(@TypeOf(graph.dependency_cache), "values")) {
+            for (graph.dependency_cache.values()) |dep| addDependencyModules(run, dep);
+        } else {
+            var it = graph.dependency_cache.valueIterator();
+            while (it.next()) |dep| addDependencyModules(run, dep.*);
+        }
+    }
+}
+
+fn addDependencyModules(run: *std.Build.Step.Run, dep: *std.Build.Dependency) void {
+    const modules = if (comptime @hasField(std.Build.Dependency, "builder"))
+        dep.builder.modules
+    else
+        dep.package.modules;
+    for (modules.keys()) |name| addExternalModuleArg(run, name);
+}
+
+fn addModuleArgsFrom(b: *std.Build, run: *std.Build.Step.Run, modules: anytype, top_level_steps: anytype) void {
+    for (modules.keys(), modules.values()) |name, module| {
+        if (ownPath(b, module)) |path| addModuleArg(b, run, name, path, "") else addExternalModuleArg(run, name);
     }
 
     var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
     var queue: std.ArrayList(*std.Build.Module) = .empty;
-    for (b.modules.values()) |m| enqueue(b, &seen, &queue, m);
+    for (modules.values()) |m| enqueue(b, &seen, &queue, m);
     var steps: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
-    for (b.top_level_steps.values()) |tls| collectCompileModules(b, &tls.step, &steps, &seen, &queue);
+    for (top_level_steps.values()) |tls| collectCompileModules(b, &tls.step, &steps, &seen, &queue);
 
     var i: usize = 0;
     while (i < queue.items.len) : (i += 1) {
         const module = queue.items[i];
-        const scope = if (ownPath(b, module)) |p| std.fs.path.dirname(p) orelse "." else continue;
+        // Scope an imported module first to the importing module's root file
+        // (so two modules sharing a directory don't clash) and also to that
+        // file's directory (for the rest of the module's files).
+        const root = ownPath(b, module) orelse continue;
+        const dir = std.fs.path.dirname(root) orelse ".";
         for (module.import_table.keys(), module.import_table.values()) |name, imported| {
-            if (ownPath(b, imported)) |path| run.addArgs(&.{ "--module", moduleArg(b, name, path, scope) });
+            if (ownPath(b, imported)) |path| {
+                addModuleArg(b, run, name, path, root);
+                if (!std.mem.eql(u8, dir, root)) addModuleArg(b, run, name, path, dir);
+            } else addExternalModuleArg(run, name);
             enqueue(b, &seen, &queue, imported);
         }
     }
@@ -221,9 +348,24 @@ fn ownPath(b: *std.Build, m: *std.Build.Module) ?[]const u8 {
     };
 }
 
-fn moduleArg(b: *std.Build, name: []const u8, path: []const u8, scope: []const u8) []const u8 {
-    if (scope.len == 0) return b.fmt("{s}={s}", .{ name, path });
-    return b.fmt("{s}={s}@{s}", .{ name, path, scope });
+fn addModuleArg(b: *std.Build, run: *std.Build.Step.Run, name: []const u8, path: []const u8, scope: []const u8) void {
+    run.addArgs(&.{ "--module", b.fmt("{s}={s}", .{ name, path }) });
+    if (scope.len > 0) run.addArgs(&.{ "--module-scope", scope });
+}
+
+fn addExternalModuleArg(run: *std.Build.Step.Run, name: []const u8) void {
+    run.addArgs(&.{ "--external-module", name });
+}
+
+/// Directory name of the build root, across Zig's Build API versions.
+fn buildRootName(b: *std.Build) []const u8 {
+    if (comptime @hasField(std.Build, "build_root")) {
+        return std.fs.path.basename(b.build_root.path orelse ".");
+    } else if (comptime @hasField(std.Build, "root")) {
+        return std.fs.path.basename(b.root.sub_path);
+    } else {
+        return std.fs.path.basename(b.root().sub_path);
+    }
 }
 
 fn joinPaths(b: *std.Build, paths: []const []const u8) []const u8 {
