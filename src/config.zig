@@ -2,6 +2,7 @@
 //! line. build.zig's `addAtlasStep` turns its Options into these arguments and
 //! takes its defaults and its Layer and Rule types from here.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const model = @import("model.zig");
 const Severity = model.Severity;
@@ -72,23 +73,43 @@ pub const Config = struct {
     }
 
     /// The file `@import(name)` means inside `importer`: the module with the
-    /// longest scope containing the importer, else an unscoped one.
+    /// longest scope containing the importer, else an unscoped one. If two
+    /// entries with the same best scope point at different files, the import
+    /// is ambiguous and resolves to nothing.
     pub fn moduleFor(cfg: Config, name: []const u8, importer: []const u8) ?[]const u8 {
         var best: ?[]const u8 = null;
         var best_len: usize = 0;
         var found = false;
+        var ambiguous = false;
         for (cfg.modules) |m| {
             if (!std.mem.eql(u8, m.name, name)) continue;
-            if (m.scope.len > 0 and !pathHasPrefix(importer, m.scope)) continue;
+            if (!scopeMatches(m.scope, importer)) continue;
             if (!found or m.scope.len > best_len) {
                 best = m.path;
                 best_len = m.scope.len;
                 found = true;
+                ambiguous = false;
+            } else if (m.scope.len == best_len and !std.mem.eql(u8, best.?, m.path)) {
+                ambiguous = true;
             }
         }
+        if (ambiguous) return null;
         return best;
     }
+
+    pub fn hasModuleName(cfg: Config, name: []const u8) bool {
+        for (cfg.modules) |m| {
+            if (std.mem.eql(u8, m.name, name)) return true;
+        }
+        return false;
+    }
 };
+
+fn scopeMatches(scope: []const u8, importer: []const u8) bool {
+    if (scope.len == 0) return true;
+    if (std.mem.eql(u8, scope, importer)) return true;
+    return pathHasPrefix(importer, scope) and importer.len > scope.len;
+}
 
 /// True when `path` is `prefix` itself or lies under the directory `prefix`.
 pub fn pathHasPrefix(path: []const u8, prefix: []const u8) bool {
@@ -105,11 +126,56 @@ pub fn pathHasPrefix(path: []const u8, prefix: []const u8) bool {
 pub fn normalizePath(arena: Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
     const slashed = try arena.dupe(u8, path);
     std.mem.replaceScalar(u8, slashed, '\\', '/');
-    const relative = if (std.fs.path.isAbsolutePosix(slashed))
-        try std.fs.path.relativePosix(arena, cwd, cwd, slashed)
+    const absolute = if (std.fs.path.isAbsolutePosix(slashed))
+        slashed
     else
-        try std.fs.path.resolvePosix(arena, &.{slashed});
+        try std.fs.path.resolvePosix(arena, &.{ cwd, slashed });
+    const relative = try std.fs.path.relativePosix(arena, cwd, cwd, absolute);
     return if (relative.len == 0) "." else relative;
+}
+
+/// A copy of the config with every string sanitised to valid UTF-8 for output.
+pub fn sanitized(arena: Allocator, cfg: *const Config) !Config {
+    var out = cfg.*;
+    out.name = try model.sanitizeText(arena, cfg.name);
+    out.out_dir = try model.sanitizeText(arena, cfg.out_dir);
+    out.roots = try sanitizeStrings(arena, cfg.roots);
+    out.usage_roots = try sanitizeStrings(arena, cfg.usage_roots);
+    out.exclude = try sanitizeStrings(arena, cfg.exclude);
+    const layers = try arena.alloc(model.Layer, cfg.layers.len);
+    for (cfg.layers, 0..) |layer, i| {
+        layers[i] = .{
+            .name = try model.sanitizeText(arena, layer.name),
+            .paths = try sanitizeStrings(arena, layer.paths),
+            .thin = layer.thin,
+        };
+    }
+    out.layers = layers;
+    const forbid = try arena.alloc(Rule, cfg.forbid.len);
+    for (cfg.forbid, 0..) |rule, i| {
+        forbid[i] = .{
+            .from = try model.sanitizeText(arena, rule.from),
+            .to = try model.sanitizeText(arena, rule.to),
+            .reason = try model.sanitizeText(arena, rule.reason),
+        };
+    }
+    out.forbid = forbid;
+    const modules = try arena.alloc(Module, cfg.modules.len);
+    for (cfg.modules, 0..) |m, i| {
+        modules[i] = .{
+            .name = try model.sanitizeText(arena, m.name),
+            .path = try model.sanitizeText(arena, m.path),
+            .scope = try model.sanitizeText(arena, m.scope),
+        };
+    }
+    out.modules = modules;
+    return out;
+}
+
+fn sanitizeStrings(arena: Allocator, strings: []const []const u8) ![]const []const u8 {
+    const out = try arena.alloc([]const u8, strings.len);
+    for (strings, 0..) |s, i| out[i] = try model.sanitizeText(arena, s);
+    return out;
 }
 
 const defaults: Config = .{};
@@ -124,7 +190,8 @@ pub const usage = std.fmt.comptimePrint(
     \\  --layer NAME=P1,P2       layer owning these paths; give layers top to bottom
     \\  --thin NAME              mark a layer as a thin front end
     \\  --forbid FROM:TO[:WHY]   forbid imports from a layer/path to another
-    \\  --module NAME=PATH[@DIR] resolve @import("NAME") (inside DIR) to a project file
+    \\  --module NAME=PATH       resolve @import("NAME") to a project file
+    \\  --module-scope DIR       scope the preceding --module to DIR (or a root file)
     \\  --out DIR                output directory (default: {s})
     \\  --min-clone-tokens N     shortest duplicated fragment reported ({d})
     \\  --min-fn-tokens N        smallest function compared as a whole ({d})
@@ -222,14 +289,25 @@ fn parseOption(arena: Allocator, cwd: []const u8, cfg: *Config, lists: *Lists, a
         const to = it.next() orelse return fail("--forbid wants FROM:TO[:WHY]", value);
         try lists.forbid.append(arena, .{ .from = try selector(arena, cwd, from), .to = try selector(arena, cwd, to), .reason = it.rest() });
     } else if (std.mem.eql(u8, arg, "--module")) {
-        const eq = std.mem.indexOfScalar(u8, value, '=') orelse return fail("--module wants NAME=PATH[@DIR]", value);
-        const rest = value[eq + 1 ..];
-        const at = std.mem.lastIndexOfScalar(u8, rest, '@');
+        const eq = std.mem.indexOfScalar(u8, value, '=') orelse return fail("--module wants NAME=PATH", value);
+        var path_part = value[eq + 1 ..];
+        var scope_part: []const u8 = "";
+        // Legacy DOM: NAME=PATH@DIR, where DIR follows a .zig/.zon path. A
+        // path such as src/v@2/root.zig is left intact.
+        if (std.mem.lastIndexOfScalar(u8, path_part, '@')) |at| {
+            if (std.mem.endsWith(u8, path_part[0..at], ".zig") or std.mem.endsWith(u8, path_part[0..at], ".zon")) {
+                scope_part = path_part[at + 1 ..];
+                path_part = path_part[0..at];
+            }
+        }
         try lists.modules.append(arena, .{
             .name = value[0..eq],
-            .path = try normalizePath(arena, cwd, if (at) |a| rest[0..a] else rest),
-            .scope = if (at) |a| try normalizePath(arena, cwd, rest[a + 1 ..]) else "",
+            .path = try normalizePath(arena, cwd, path_part),
+            .scope = if (scope_part.len > 0) try normalizePath(arena, cwd, scope_part) else "",
         });
+    } else if (std.mem.eql(u8, arg, "--module-scope")) {
+        if (lists.modules.items.len == 0) return fail("--module-scope needs a preceding --module", value);
+        lists.modules.items[lists.modules.items.len - 1].scope = try normalizePath(arena, cwd, value);
     } else if (std.mem.eql(u8, arg, "--out")) {
         cfg.out_dir = value;
     } else {
@@ -260,17 +338,25 @@ fn selector(arena: Allocator, cwd: []const u8, s: []const u8) ![]const u8 {
 }
 
 /// A rule side must name a layer or a path inside (or around) a root, so a
-/// typo can't switch the rule off.
+/// typo can't switch the rule off. A bare word with no path separator is a
+/// layer misspelling unless a non-"." root has that exact path.
 fn checkSelector(cfg: Config, s: []const u8) ParseError!void {
     if (cfg.layerIndex(s) != null) return;
     for (cfg.roots) |root| {
+        if (std.mem.eql(u8, root, ".")) continue;
         if (pathHasPrefix(s, root) or pathHasPrefix(root, s)) return;
     }
+    // With `--root .`, a path-like selector can still be valid; a bare word
+    // cannot be told apart from a misspelled layer name, so reject it.
+    const has_root_dot = for (cfg.roots) |root| {
+        if (std.mem.eql(u8, root, ".")) break true;
+    } else false;
+    if (has_root_dot and std.mem.indexOfAny(u8, s, "/\\.") != null) return;
     return fail("--forbid names neither a layer nor a path under a root", s);
 }
 
 fn fail(what: []const u8, arg: []const u8) ParseError {
-    std.debug.print("zigatlas: {s}: {s}\n\n{s}", .{ what, arg, usage });
+    if (!builtin.is_test) std.debug.print("zigatlas: {s}: {s}\n\n{s}", .{ what, arg, usage });
     return error.InvalidArguments;
 }
 
@@ -278,11 +364,11 @@ test "parse layers, rules and thresholds" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const cfg = try parse(arena_state.allocator(), &.{
-        "--root",                 "./src/",    "--layer",  "cli=src/main.zig",
-        "--layer",                "fs=src/fs", "--layer",  "net=/proj/src/net,src/dht",
-        "--thin",                 "cli",       "--forbid", "fs:net:go through cluster",
-        "--max-params",           "4",         "--check",  "--module",
-        "pkg=./src/root.zig@app",
+        "--root",             "./src/",         "--layer",  "cli=src/main.zig",
+        "--layer",            "fs=src/fs",      "--layer",  "net=/proj/src/net,src/dht",
+        "--thin",             "cli",            "--forbid", "fs:net:go through cluster",
+        "--max-params",       "4",              "--check",  "--module",
+        "pkg=./src/root.zig", "--module-scope", "app",
     }, "/proj");
     try std.testing.expectEqualStrings("src", cfg.roots[0]);
     try std.testing.expectEqualStrings(".", cfg.usage_roots[0]);
@@ -317,4 +403,56 @@ test "a misspelt rule is rejected" {
     try std.testing.expectError(error.InvalidArguments, parse(arena_state.allocator(), &.{
         "--layer", "top=src/top", "--forbid", "botom:top",
     }, "/p"));
+}
+
+test "paths resolve against the cwd, including parent steps" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("src/core", try normalizePath(a, "/p/sub", "/p/sub/src/core"));
+    try std.testing.expectEqualStrings("src/ui", try normalizePath(a, "/p/sub", "../sub/src/ui"));
+    try std.testing.expectEqualStrings("../other/x.zig", try normalizePath(a, "/p/sub", "../other/x.zig"));
+    const cfg = try parse(a, &.{
+        "--root",   "../sub/src/core", "--layer", "ui=../sub/src/ui", "--layer", "core=../sub/src/core",
+        "--forbid", "ui:core",
+    }, "/p/sub");
+    try std.testing.expectEqualStrings("src/core", cfg.roots[0]);
+    try std.testing.expectEqualStrings("src/ui", cfg.layers[0].paths[0]);
+    try std.testing.expectEqualStrings("src/core", cfg.layers[1].paths[0]);
+    try std.testing.expectEqualStrings("core", cfg.layerOf("src/core/a.zig").?);
+}
+
+test "forbid with a dot root rejects bare misspelled layers" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.InvalidArguments, parse(arena_state.allocator(), &.{
+        "--root",   ".",         "--layer", "top=src/top", "--layer", "core=src/core",
+        "--forbid", "botom:top",
+    }, "/p"));
+    _ = try parse(arena_state.allocator(), &.{
+        "--root",   ".",            "--layer", "top=src/top", "--layer", "core=src/core",
+        "--forbid", "src/bad:core",
+    }, "/p");
+}
+
+test "module paths with @ are not split; scopes and ties are explicit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const cfg = try parse(a, &.{
+        "--module",       "lib=v@2/root.zig",
+        "--module",       "backend=src/impl_a/root.zig",
+        "--module-scope", "src/server.zig",
+        "--module",       "backend=src/impl_b/root.zig",
+        "--module-scope", "src/tool.zig",
+        "--module",       "dup=src/a/root.zig",
+        "--module-scope", "src/same.zig",
+        "--module",       "dup=src/b/root.zig",
+        "--module-scope", "src/same.zig",
+    }, "/p");
+    try std.testing.expectEqualStrings("v@2/root.zig", cfg.moduleFor("lib", "src/x.zig").?);
+    try std.testing.expectEqualStrings("src/impl_a/root.zig", cfg.moduleFor("backend", "src/server.zig").?);
+    try std.testing.expectEqualStrings("src/impl_b/root.zig", cfg.moduleFor("backend", "src/tool.zig").?);
+    // Same name and scope pointing at two files is ambiguous, not first-wins.
+    try std.testing.expect(cfg.moduleFor("dup", "src/same.zig") == null);
 }

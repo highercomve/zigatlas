@@ -58,17 +58,27 @@ pub fn overview(arena: Allocator, cfg: *const Config, atlas: model.Atlas) ![]con
 
 fn findingSummary(w: *Writer, findings: []const model.Finding) !void {
     try w.writeAll("## Findings at a glance\n\n| kind | error | warn | info |\n|---|---:|---:|---:|\n");
-    inline for (std.meta.fields(model.FindingKind)) |field| {
-        const kind: model.FindingKind = @enumFromInt(field.value);
-        var counts = [_]u32{ 0, 0, 0 };
-        for (findings) |f| {
-            if (f.kind == kind) counts[f.severity.rank()] += 1;
+    const info = @typeInfo(model.FindingKind).@"enum";
+    if (comptime @hasField(@TypeOf(info), "fields")) {
+        inline for (info.fields) |field| {
+            try findingRow(w, findings, @enumFromInt(field.value), field.name);
         }
-        if (counts[0] + counts[1] + counts[2] > 0) {
-            try w.print("| {s} | {d} | {d} | {d} |\n", .{ field.name, counts[2], counts[1], counts[0] });
+    } else {
+        inline for (info.field_names, info.field_values) |name, value| {
+            try findingRow(w, findings, @enumFromInt(value), name);
         }
     }
     try w.writeAll("\n");
+}
+
+fn findingRow(w: *Writer, findings: []const model.Finding, kind: model.FindingKind, name: []const u8) !void {
+    var counts = [_]u32{ 0, 0, 0 };
+    for (findings) |f| {
+        if (f.kind == kind) counts[f.severity.rank()] += 1;
+    }
+    if (counts[0] + counts[1] + counts[2] > 0) {
+        try w.print("| {s} | {d} | {d} | {d} |\n", .{ name, counts[2], counts[1], counts[0] });
+    }
 }
 
 fn layerSection(arena: Allocator, w: *Writer, cfg: *const Config, atlas: model.Atlas) !void {
@@ -84,7 +94,7 @@ fn layerSection(arena: Allocator, w: *Writer, cfg: *const Config, atlas: model.A
     for (names) |name| {
         var files: u32 = 0;
         var lines: u32 = 0;
-        var into: std.StringArrayHashMapUnmanaged(u32) = .empty;
+        var into: std.array_hash_map.String(u32) = .empty;
         for (atlas.files) |f| {
             if (!std.mem.eql(u8, f.layer orelse "(none)", name)) continue;
             files += 1;
@@ -117,7 +127,7 @@ const DirEdge = struct { from: []const u8, to: []const u8, count: u32 };
 fn dirEdges(arena: Allocator, atlas: model.Atlas) ![]DirEdge {
     var dir_of: std.StringHashMapUnmanaged([]const u8) = .empty;
     for (atlas.files) |f| try dir_of.put(arena, f.path, f.dir);
-    var counts: std.StringArrayHashMapUnmanaged(DirEdge) = .empty;
+    var counts: std.array_hash_map.String(DirEdge) = .empty;
     for (atlas.files) |f| {
         for (f.imports) |imp| {
             const to = dir_of.get(imp.resolved orelse continue).?;
@@ -308,8 +318,8 @@ pub fn mermaid(arena: Allocator, cfg: *const Config, atlas: model.Atlas) ![]cons
     // A directory sits in its layer's group when all its files share that
     // layer; one holding files of several layers is drawn outside the groups
     // and labelled with them.
-    var dir_layer: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
-    var dir_label: std.StringArrayHashMapUnmanaged([]const u8) = .empty;
+    var dir_layer: std.array_hash_map.String([]const u8) = .empty;
+    var dir_label: std.array_hash_map.String([]const u8) = .empty;
     for (atlas.files) |f| {
         const layer = f.layer orelse "";
         const gop = try dir_layer.getOrPut(arena, f.dir);

@@ -112,7 +112,7 @@ fn addAtlasRun(b: *std.Build, exe: *std.Build.Step.Compile, options: Options) *s
     // Inputs are whole source trees the build system does not track.
     run.has_side_effects = true;
 
-    run.addArgs(&.{ "--name", options.name orelse std.fs.path.basename(b.build_root.path orelse ".") });
+    run.addArgs(&.{ "--name", options.name orelse buildRootName(b) });
     for (options.roots) |r| run.addArgs(&.{ "--root", r });
     for (options.usage_roots) |r| run.addArgs(&.{ "--usage-root", r });
     for (options.exclude) |e| run.addArgs(&.{ "--exclude", e });
@@ -121,10 +121,9 @@ fn addAtlasRun(b: *std.Build, exe: *std.Build.Step.Compile, options: Options) *s
         if (layer.thin) run.addArgs(&.{ "--thin", layer.name });
     }
     for (options.forbid) |r| run.addArgs(&.{ "--forbid", b.fmt("{s}:{s}:{s}", .{ r.from, r.to, r.reason }) });
-    for (options.modules) |m| run.addArgs(&.{ "--module", moduleArg(b, m.name, m.path, m.scope) });
+    for (options.modules) |m| addModuleArg(b, run, m.name, m.path, m.scope);
     addModuleArgs(b, run);
 
-    run.addArgs(&.{ "--out", b.getInstallPath(.prefix, options.output) });
     const numbers = [_]struct { []const u8, u32 }{
         .{ "--min-clone-tokens", options.min_clone_tokens },
         .{ "--min-fn-tokens", options.min_fn_tokens },
@@ -135,10 +134,25 @@ fn addAtlasRun(b: *std.Build, exe: *std.Build.Step.Compile, options: Options) *s
         .{ "--thin-max-complexity", options.thin_max_complexity },
     };
     for (numbers) |n| run.addArgs(&.{ n[0], b.fmt("{d}", .{n[1]}) });
-    if (b.args) |args| run.addArgs(args);
+    if (comptime @hasDecl(std.Build.Step.Run, "addPassthruArgs")) {
+        run.addPassthruArgs();
+    } else if (b.args) |args| run.addArgs(args);
 
     const step = b.step(options.step_name, options.step_description);
-    step.dependOn(&run.step);
+    if (comptime @hasDecl(std.Build, "getInstallPath")) {
+        run.addArgs(&.{ "--out", b.getInstallPath(.prefix, options.output) });
+        step.dependOn(&run.step);
+    } else {
+        // 0.17+: install paths resolve in the make phase, so the tool writes
+        // to a generated directory that is installed under the prefix.
+        const out_dir = run.addOutputDirectoryArg2(options.output, .{ .prefix = "--out=" });
+        const install = b.addInstallDirectory(.{
+            .source_dir = out_dir,
+            .install_dir = .prefix,
+            .install_subdir = options.output,
+        });
+        step.dependOn(&install.step);
+    }
     return step;
 }
 
@@ -148,22 +162,30 @@ fn addAtlasRun(b: *std.Build, exe: *std.Build.Step.Compile, options: Options) *s
 /// on `createModule` modules and compile steps) by their import name inside
 /// the importing module's directory.
 fn addModuleArgs(b: *std.Build, run: *std.Build.Step.Run) void {
-    for (b.modules.keys(), b.modules.values()) |name, module| {
-        if (ownPath(b, module)) |path| run.addArgs(&.{ "--module", moduleArg(b, name, path, "") });
+    if (comptime @hasField(std.Build, "modules")) {
+        addModuleArgsFrom(b, run, &b.modules, &b.top_level_steps);
+    } else {
+        addModuleArgsFrom(b, run, &b.package.modules, &b.package.top_level_steps);
+    }
+}
+
+fn addModuleArgsFrom(b: *std.Build, run: *std.Build.Step.Run, modules: anytype, top_level_steps: anytype) void {
+    for (modules.keys(), modules.values()) |name, module| {
+        if (ownPath(b, module)) |path| addModuleArg(b, run, name, path, "");
     }
 
     var seen: std.AutoHashMapUnmanaged(*std.Build.Module, void) = .empty;
     var queue: std.ArrayList(*std.Build.Module) = .empty;
-    for (b.modules.values()) |m| enqueue(b, &seen, &queue, m);
+    for (modules.values()) |m| enqueue(b, &seen, &queue, m);
     var steps: std.AutoHashMapUnmanaged(*std.Build.Step, void) = .empty;
-    for (b.top_level_steps.values()) |tls| collectCompileModules(b, &tls.step, &steps, &seen, &queue);
+    for (top_level_steps.values()) |tls| collectCompileModules(b, &tls.step, &steps, &seen, &queue);
 
     var i: usize = 0;
     while (i < queue.items.len) : (i += 1) {
         const module = queue.items[i];
         const scope = if (ownPath(b, module)) |p| std.fs.path.dirname(p) orelse "." else continue;
         for (module.import_table.keys(), module.import_table.values()) |name, imported| {
-            if (ownPath(b, imported)) |path| run.addArgs(&.{ "--module", moduleArg(b, name, path, scope) });
+            if (ownPath(b, imported)) |path| addModuleArg(b, run, name, path, scope);
             enqueue(b, &seen, &queue, imported);
         }
     }
@@ -196,9 +218,20 @@ fn ownPath(b: *std.Build, m: *std.Build.Module) ?[]const u8 {
     };
 }
 
-fn moduleArg(b: *std.Build, name: []const u8, path: []const u8, scope: []const u8) []const u8 {
-    if (scope.len == 0) return b.fmt("{s}={s}", .{ name, path });
-    return b.fmt("{s}={s}@{s}", .{ name, path, scope });
+fn addModuleArg(b: *std.Build, run: *std.Build.Step.Run, name: []const u8, path: []const u8, scope: []const u8) void {
+    run.addArgs(&.{ "--module", b.fmt("{s}={s}", .{ name, path }) });
+    if (scope.len > 0) run.addArgs(&.{ "--module-scope", scope });
+}
+
+/// Directory name of the build root, across Zig's Build API versions.
+fn buildRootName(b: *std.Build) []const u8 {
+    if (comptime @hasField(std.Build, "build_root")) {
+        return std.fs.path.basename(b.build_root.path orelse ".");
+    } else if (comptime @hasField(std.Build, "root")) {
+        return std.fs.path.basename(b.root.sub_path);
+    } else {
+        return std.fs.path.basename(b.root().sub_path);
+    }
 }
 
 fn joinPaths(b: *std.Build, paths: []const []const u8) []const u8 {

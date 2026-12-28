@@ -54,7 +54,7 @@ fn wholeFunctions(
     const group = try arena.alloc(u32, bodies.len);
     @memset(group, 0);
 
-    var by_hash: std.AutoArrayHashMapUnmanaged(u64, std.ArrayList(u32)) = .empty;
+    var by_hash: std.array_hash_map.Auto(u64, std.ArrayList(u32)) = .empty;
     for (bodies, 0..) |body, i| {
         if (body.hashes.len < cfg.min_fn_tokens) continue;
         if (functions[body.function].allowed != null) continue;
@@ -309,7 +309,7 @@ fn sameName(
     group: []const u32,
     findings: *std.ArrayList(model.Finding),
 ) !void {
-    var by_name: std.StringArrayHashMapUnmanaged(std.ArrayList(u32)) = .empty;
+    var by_name: std.array_hash_map.String(std.ArrayList(u32)) = .empty;
     for (bodies, 0..) |body, bi| {
         const f = functions[body.function];
         if (f.owner.len != 0 or body.hashes.len < min_same_name_tokens or f.allowed != null) continue;
@@ -431,7 +431,7 @@ const scan = @import("scan.zig");
 
 fn run(arena: Allocator, cfg: *const Config, files: []const [2][]const u8) ![]const model.Finding {
     var b = scan.Builder.init(arena, cfg);
-    for (files) |f| try b.addFile(f[0], try arena.dupeZ(u8, f[1]));
+    for (files) |f| try b.addFile(f[0], try arena.dupeSentinel(u8, f[1], 0));
     try detect(arena, cfg, b.bodies.items, b.functions.items, &b.findings);
     return b.findings.items;
 }

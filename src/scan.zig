@@ -2,6 +2,7 @@
 //! with their metrics and cross-file calls, and the normalized token streams
 //! clone detection compares.
 const std = @import("std");
+const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
 const Ast = std.zig.Ast;
 const Node = Ast.Node;
@@ -9,15 +10,16 @@ const TokenIndex = Ast.TokenIndex;
 const model = @import("model.zig");
 const Config = @import("config.zig").Config;
 
-/// Files nested deeper than this are reported, not parsed: std's parser
-/// recurses per level and overflows the stack in the low thousands.
+/// Bracket nesting deeper than this is reported, not parsed.
 const max_nesting = 200;
-/// Containers walked deeper than this are skipped (real code stays far below).
-const max_container_depth = 64;
+/// Extremely long else-if chains or prefix runs are reported rather than
+/// risking parser recursion even with the larger parser stack.
+const max_parser_depth = 20_000;
+/// Parser stack: valid Zig can recurse deeply without bracket nesting
+/// (long else-if chains, prefix runs); std's default stack can overflow.
+const parse_stack_size = 64 << 20;
 /// Re-export hops followed for one call before giving up on it.
 const max_reexport_hops = 8;
-/// Passes over a file's declarations to resolve aliases defined out of order.
-const max_alias_rounds = 8;
 /// Longest text kept for a doc line, a signature and a field type.
 const doc_max = 160;
 const signature_max = 200;
@@ -32,6 +34,9 @@ pub const Body = struct {
     function: u32,
     hashes: []const u64,
     lines: []const u32,
+    /// Ranges (token indices in `hashes`) of if/else chains and switch
+    /// expressions: repeated rows inside one of these are not fragments.
+    regions: []const [2]u32 = &.{},
 };
 
 /// What the whole project does with names: how often each identifier
@@ -65,15 +70,15 @@ pub const Builder = struct {
         const lines: u32 = if (source.len == 0) 0 else @intCast(line_starts.len);
         const dir = std.fs.path.dirnamePosix(path) orelse ".";
 
-        if (tooDeep(source)) |line| {
+        if (tooDeep(source)) |deep| {
             try b.files.append(b.arena, .{
                 .path = path,
                 .dir = dir,
                 .layer = b.cfg.layerOf(path),
                 .lines = lines,
                 .parse_errors = 1,
-                .parse_error_line = line,
-                .parse_note = "nested more than 200 levels deep; not analysed",
+                .parse_error_line = deep.line,
+                .parse_note = deep.note,
             });
             return;
         }
@@ -81,7 +86,7 @@ pub const Builder = struct {
         // The tree and per-file tables live only while the file is scanned.
         var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer scratch.deinit();
-        const tree = try Ast.parse(scratch.allocator(), source, .zig);
+        const tree = try parseSource(scratch.allocator(), source);
         var s: FileScan = .{
             .b = b,
             .tmp = scratch.allocator(),
@@ -94,44 +99,55 @@ pub const Builder = struct {
         try s.run();
     }
 
-    /// Counts the identifiers of a file that is not scanned (tests, tools), so
-    /// a public function used only there is not reported as unused.
-    pub fn countUsage(b: *Builder, source: [:0]const u8) !void {
-        var tokenizer = std.zig.Tokenizer.init(source);
-        var prev: std.zig.Token.Tag = .invalid;
-        var pending: ?std.zig.Token = null;
-        var before_pending: std.zig.Token.Tag = .invalid;
-        while (true) {
-            const tok = tokenizer.next();
-            if (pending) |p| try b.noteIdent(identText(source[p.loc.start..p.loc.end]), before_pending, tok.tag);
-            pending = null;
-            if (tok.tag == .eof) break;
-            if (tok.tag == .identifier) {
-                pending = tok;
-                before_pending = prev;
-            }
-            prev = tok.tag;
-        }
+    /// Records a scanned file that could not be read, as a parse error finding
+    /// so `--check` cannot pass while part of the root was silently skipped.
+    pub fn addUnreadable(b: *Builder, path: []const u8, err: anyerror) !void {
+        const dir = std.fs.path.dirnamePosix(path) orelse ".";
+        try b.files.append(b.arena, .{
+            .path = path,
+            .dir = dir,
+            .layer = b.cfg.layerOf(path),
+            .lines = 0,
+            .parse_errors = 1,
+            .parse_error_line = 1,
+            .parse_note = try std.fmt.allocPrint(b.arena, "cannot read file: {s}", .{@errorName(err)}),
+        });
     }
 
-    /// Counts one identifier, and records it as a bare value when it is not
-    /// being declared, accessed (`name.x`) or called (`name(`).
-    fn noteIdent(b: *Builder, name: []const u8, prev: std.zig.Token.Tag, next: std.zig.Token.Tag) !void {
-        const gop = try b.names.counts.getOrPut(b.arena, name);
-        gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1;
-        const declared = prev == .keyword_const or prev == .keyword_var or prev == .keyword_fn;
-        if (!declared and next != .period and next != .l_paren) try b.names.bare.put(b.arena, name, {});
+    /// Counts uses of identifiers in a file that is not scanned (tests, tools),
+    /// so a public function used only there is not reported as unused.
+    pub fn countUsage(b: *Builder, source: [:0]const u8) !void {
+        var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+        defer scratch.deinit();
+        const sa = scratch.allocator();
+        var toks: std.ArrayList(UsageTok) = .empty;
+        var tokenizer = std.zig.Tokenizer.init(source);
+        while (true) {
+            const tok = tokenizer.next();
+            const name: []const u8 = if (tok.tag == .identifier) identText(source[tok.loc.start..tok.loc.end]) else "";
+            try toks.append(sa, .{ .tag = tok.tag, .name = name });
+            if (tok.tag == .eof) break;
+        }
+        try countNamesInTags(b, UsageCtx{ .toks = toks.items });
     }
 
     /// Rewrites calls made through re-exports (`pkg.settings.cacheInfo(` with
     /// `pub const settings = @import("settings.zig")` in pkg's root) to the
-    /// file that defines the function. Call after every file is added.
+    /// file that defines the function, and drops call ids that resolve to no
+    /// function in a scanned file. Call after every file is added.
     pub fn resolveCalls(b: *Builder) !void {
+        var scanned: std.StringHashMapUnmanaged(void) = .empty;
+        for (b.files.items) |f| try scanned.put(b.arena, f.path, {});
+        var function_ids: std.StringHashMapUnmanaged(void) = .empty;
+        for (b.functions.items) |f| try function_ids.put(b.arena, f.id, {});
+
         for (b.functions.items) |*f| {
             var out: std.ArrayList([]const u8) = .empty;
             var seen: std.StringHashMapUnmanaged(void) = .empty;
             for (f.calls) |call| {
-                const resolved = try b.resolveCall(call);
+                const resolved = (try b.resolveCall(call)) orelse continue;
+                const colon = std.mem.indexOfScalar(u8, resolved, ':') orelse resolved.len;
+                if (scanned.contains(resolved[0..colon]) and !function_ids.contains(resolved)) continue;
                 const gop = try seen.getOrPut(b.arena, resolved);
                 if (!gop.found_existing) try out.append(b.arena, resolved);
             }
@@ -139,7 +155,7 @@ pub const Builder = struct {
         }
     }
 
-    fn resolveCall(b: *Builder, call: []const u8) ![]const u8 {
+    fn resolveCall(b: *Builder, call: []const u8) !?[]const u8 {
         const colon = std.mem.indexOfScalar(u8, call, ':') orelse return call;
         var file = call[0..colon];
         var path = call[colon + 1 ..];
@@ -149,8 +165,8 @@ pub const Builder = struct {
             const dot = std.mem.indexOfScalar(u8, path, '.') orelse break;
             const alias = exports.get(path[0..dot]) orelse break;
             if (!alias.is_project) break;
-            // A re-export loop: keep what the source said.
-            if (hops == max_reexport_hops) return call;
+            // Too deep, or a re-export loop: leave the call unresolved.
+            if (hops == max_reexport_hops) return null;
             file = alias.file;
             path = if (alias.member.len == 0)
                 path[dot + 1 ..]
@@ -158,7 +174,7 @@ pub const Builder = struct {
                 try std.fmt.allocPrint(b.arena, "{s}{s}", .{ alias.member, path[dot..] });
         }
         if (hops == 0) return call;
-        return std.fmt.allocPrint(b.arena, "{s}:{s}", .{ file, path });
+        return @as(?[]const u8, try std.fmt.allocPrint(b.arena, "{s}:{s}", .{ file, path }));
     }
 };
 
@@ -168,6 +184,59 @@ const Alias = struct {
     is_project: bool,
     /// Dotted path inside that file, e.g. `Node` for `@import("root.zig").Node`.
     member: []const u8,
+    /// A value of a known type (typed parameter/local), so only one level of
+    /// method access (`value.method(`) refers to a project function.
+    instance: bool = false,
+};
+
+const DeclInfo = struct {
+    /// Qualified id for private functions, so same-named helpers in other
+    /// files or containers do not collapse into the same clone token.
+    private_id: ?[]const u8 = null,
+    /// Constants, imports and functions keep their name in clone hashes; type
+    /// names are erased so the same logic on two types still matches.
+    keep_name: bool = false,
+};
+
+const LocalMap = std.StringHashMapUnmanaged(?Alias);
+
+const UsageTok = struct {
+    tag: std.zig.Token.Tag,
+    name: []const u8,
+};
+
+const UsageCtx = struct {
+    toks: []const UsageTok,
+
+    fn len(ctx: UsageCtx) usize {
+        return ctx.toks.len;
+    }
+    fn tag(ctx: UsageCtx, i: usize) std.zig.Token.Tag {
+        return ctx.toks[i].tag;
+    }
+    fn name(ctx: UsageCtx, i: usize) []const u8 {
+        return ctx.toks[i].name;
+    }
+    fn isNonValue(_: UsageCtx, _: usize) bool {
+        return false;
+    }
+};
+
+const FileCtx = struct {
+    s: *FileScan,
+
+    fn len(ctx: FileCtx) usize {
+        return ctx.s.tree.tokens.items(.tag).len;
+    }
+    fn tag(ctx: FileCtx, i: usize) std.zig.Token.Tag {
+        return ctx.s.tree.tokenTag(@intCast(i));
+    }
+    fn name(ctx: FileCtx, i: usize) []const u8 {
+        return identName(ctx.s.tree, @intCast(i));
+    }
+    fn isNonValue(ctx: FileCtx, i: usize) bool {
+        return ctx.s.non_value[i];
+    }
 };
 
 const PendingFn = struct {
@@ -182,7 +251,16 @@ const PendingFn = struct {
 const PendingVar = struct {
     node: Node.Index,
     owner: []const u8,
-    done: bool = false,
+    state: enum { unresolved, resolving, done } = .unresolved,
+    resolved: ?Alias = null,
+};
+
+const ReturnedLocals = struct {
+    qualified: []const u8,
+    owner: []const u8,
+    node: Node.Index,
+    first: TokenIndex,
+    last: TokenIndex,
 };
 
 const FileScan = struct {
@@ -194,11 +272,18 @@ const FileScan = struct {
     dir: []const u8,
     line_starts: []const u32,
     lines: u32,
-    /// Aliases keyed by "owner\x00name": visible in that container and below.
-    aliases: std.StringHashMapUnmanaged(Alias) = .empty,
+    /// Variable declarations that may be aliases, keyed by "owner\x00name".
+    var_index: std.StringHashMapUnmanaged(u32) = .empty,
     file_aliases: std.StringHashMapUnmanaged(Alias) = .empty,
-    /// Names declared at file scope; clone hashes keep them.
-    file_names: std.StringHashMapUnmanaged(void) = .empty,
+    /// Declarations per owner scope; clone hashes keep their identity.
+    scope_decls: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(DeclInfo)) = .empty,
+    /// Function-local aliases inherited by methods of a returned container.
+    inherited_locals: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(?Alias)) = .empty,
+    returned_locals_pending: std.ArrayList(ReturnedLocals) = .empty,
+    /// Tokens that are declarations or type syntax, never bare values.
+    non_value: []bool = &.{},
+    /// Merged token ranges of if/switch AST nodes in this file.
+    code_regions: std.ArrayList([2]TokenIndex) = .empty,
     pending: std.ArrayList(PendingFn) = .empty,
     vars: std.ArrayList(PendingVar) = .empty,
     imports: std.ArrayList(model.Import) = .empty,
@@ -208,13 +293,44 @@ const FileScan = struct {
     /// Per line (1-based), the `@atlas allow` reason on it or in the comment block above it.
     allow_at: []?[]const u8 = &.{},
 
+    fn collectRegions(s: *FileScan) !void {
+        const tree = s.tree;
+        const node_tags = tree.nodes.items(.tag);
+        for (node_tags, 0..) |tag, idx| {
+            switch (tag) {
+                .if_simple, .@"if", .@"switch", .switch_comma => {
+                    const node: Node.Index = @enumFromInt(@as(u32, @intCast(idx)));
+                    try s.code_regions.append(s.tmp, .{ tree.firstToken(node), tree.lastToken(node) });
+                },
+                else => {},
+            }
+        }
+        if (s.code_regions.items.len == 0) return;
+        std.mem.sort([2]TokenIndex, s.code_regions.items, {}, rangeLess);
+        var out: usize = 0;
+        for (s.code_regions.items) |r| {
+            if (out > 0 and r[0] <= s.code_regions.items[out - 1][1]) {
+                s.code_regions.items[out - 1][1] = @max(s.code_regions.items[out - 1][1], r[1]);
+            } else {
+                s.code_regions.items[out] = r;
+                out += 1;
+            }
+        }
+        s.code_regions.shrinkRetainingCapacity(out);
+    }
+
     fn run(s: *FileScan) !void {
         const b = s.b;
         const tree = s.tree;
 
+        s.non_value = try s.tmp.alloc(bool, tree.tokens.items(.tag).len);
+        @memset(s.non_value, false);
         try s.indexAllows();
-        try s.walkMembers(tree.rootDecls(), "", null, 0);
+        try s.collectRegions();
+        try s.walkMembers(tree.rootDecls(), "", null);
+        try s.buildVarIndex();
         try s.resolveAliases();
+        try s.collectInheritedLocals();
         std.mem.sort([2]TokenIndex, s.test_ranges.items, {}, rangeLess);
         try s.collectImports();
         for (s.pending.items) |p| try s.addFunction(p);
@@ -256,63 +372,127 @@ const FileScan = struct {
 
     // ---- declarations -------------------------------------------------
 
-    fn walkMembers(s: *FileScan, members: []const Node.Index, owner: []const u8, allowed: ?[]const u8, depth: u32) Allocator.Error!void {
-        if (depth > max_container_depth) return;
+    fn walkMembers(s: *FileScan, members: []const Node.Index, owner: []const u8, allowed: ?[]const u8) Allocator.Error!void {
         const tree = s.tree;
         for (members) |member| {
             switch (tree.nodeTag(member)) {
-                .fn_decl => try s.fnDecl(member, owner, allowed, depth),
+                .fn_decl => try s.fnDecl(member, owner, allowed),
                 .fn_proto_simple, .fn_proto_multi, .fn_proto_one, .fn_proto => try s.externFn(member, owner, allowed),
                 .test_decl => {
                     s.tests += 1;
                     try s.test_ranges.append(s.tmp, .{ tree.firstToken(member), tree.lastToken(member) });
                 },
-                .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => try s.varDecl(member, owner, allowed, depth),
+                .global_var_decl, .local_var_decl, .simple_var_decl, .aligned_var_decl => try s.varDecl(member, owner, allowed),
                 else => {},
             }
         }
     }
 
-    fn fnDecl(s: *FileScan, node: Node.Index, owner: []const u8, allowed: ?[]const u8, depth: u32) !void {
+    fn noteDecl(s: *FileScan, owner: []const u8, name: []const u8, info: DeclInfo) !void {
+        const gop = try s.scope_decls.getOrPut(s.tmp, owner);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.put(s.tmp, name, info);
+    }
+
+    fn lookupDecl(s: *FileScan, owner: []const u8, name: []const u8) ?DeclInfo {
+        var scope = owner;
+        while (true) {
+            if (s.scope_decls.get(scope)) |decls| {
+                if (decls.get(name)) |decl| return decl;
+            }
+            if (scope.len == 0) return null;
+            scope = parentScope(scope);
+        }
+    }
+
+    fn markToken(s: *FileScan, t: TokenIndex) void {
+        if (t < s.non_value.len) s.non_value[t] = true;
+    }
+
+    fn markRange(s: *FileScan, first: TokenIndex, last: TokenIndex) void {
+        if (first > last) return;
+        var t = first;
+        while (t <= last) : (t += 1) s.markToken(t);
+    }
+
+    fn markProto(s: *FileScan, proto: Ast.full.FnProto) void {
+        const tree = s.tree;
+        if (proto.name_token) |t| s.markToken(t);
+        if (proto.ast.return_type.unwrap()) |ret| s.markRange(tree.firstToken(ret), tree.lastToken(ret));
+        var it = proto.iterate(tree);
+        while (it.next()) |param| {
+            if (param.name_token) |t| s.markToken(t);
+            if (param.type_expr) |te| s.markRange(tree.firstToken(te), tree.lastToken(te));
+        }
+    }
+
+    fn fnDecl(s: *FileScan, node: Node.Index, owner: []const u8, allowed: ?[]const u8) !void {
         const tree = s.tree;
         var buf: [1]Node.Index = undefined;
         const proto = tree.fullFnProto(&buf, node) orelse return;
         const name_tok = proto.name_token orelse return;
-        if (owner.len == 0) try s.file_names.put(s.tmp, identName(tree, name_tok), {});
+        const name = identName(tree, name_tok);
+        const qualified = try s.qualify(owner, name);
+        const is_export = if (proto.extern_export_inline_token) |t| tree.tokenTag(t) == .keyword_export else false;
+        const private_id = if (proto.visib_token == null and !is_export)
+            try std.fmt.allocPrint(s.b.arena, "{s}:{s}", .{ s.path, qualified })
+        else
+            null;
+        try s.noteDecl(owner, name, .{ .private_id = private_id, .keep_name = true });
+        s.markProto(proto);
 
         var pending: PendingFn = .{ .node = node, .owner = owner, .allowed = s.allowAt(s.lineOf(tree.firstToken(node))) orelse allowed };
         // `fn List(comptime T: type) type { return struct { ... }; }`: the
         // struct is a type of its own, named after the function.
         if (returnedContainer(tree, node)) |container_node| {
-            const qualified = try s.qualify(owner, identName(tree, name_tok));
+            const body = tree.nodeData(node).node_and_node[1];
+            const body_first = tree.firstToken(body);
+            const container_first = tree.firstToken(container_node);
+            if (container_first > body_first) {
+                try s.returned_locals_pending.append(s.tmp, .{
+                    .qualified = qualified,
+                    .owner = owner,
+                    .node = node,
+                    .first = body_first,
+                    .last = container_first - 1,
+                });
+            }
             var cbuf: [2]Node.Index = undefined;
             const container = tree.fullContainerDecl(&cbuf, container_node).?;
             try s.addContainer(container, node, qualified, proto.visib_token != null, pending.allowed);
-            try s.walkMembers(container.ast.members, qualified, pending.allowed, depth + 1);
-            pending.exclude = .{ tree.firstToken(container_node), tree.lastToken(container_node) };
+            try s.walkMembers(container.ast.members, qualified, pending.allowed);
+            pending.exclude = .{ container_first, tree.lastToken(container_node) };
         }
         try s.pending.append(s.tmp, pending);
     }
 
-    fn varDecl(s: *FileScan, node: Node.Index, owner: []const u8, allowed: ?[]const u8, depth: u32) !void {
+    fn varDecl(s: *FileScan, node: Node.Index, owner: []const u8, allowed: ?[]const u8) !void {
         const tree = s.tree;
         const decl = tree.fullVarDecl(node) orelse return;
-        const name = identName(tree, decl.ast.mut_token + 1);
-        const init_node = decl.ast.init_node.unwrap() orelse return;
+        const name_tok = decl.ast.mut_token + 1;
+        const name = identName(tree, name_tok);
+        s.markToken(name_tok);
+        if (decl.ast.type_node.unwrap()) |tn| s.markRange(tree.firstToken(tn), tree.lastToken(tn));
+        const init_node = decl.ast.init_node.unwrap() orelse {
+            try s.noteDecl(owner, name, .{ .keep_name = true });
+            try s.vars.append(s.tmp, .{ .node = node, .owner = owner });
+            return;
+        };
 
         var buf: [2]Node.Index = undefined;
         const container = tree.fullContainerDecl(&buf, init_node) orelse {
             // Constants and imports keep their name in clone hashes; type
             // names don't, so the same logic on two types still matches.
-            if (owner.len == 0) try s.file_names.put(s.tmp, name, {});
+            try s.noteDecl(owner, name, .{ .keep_name = true });
             // Maybe an alias; resolved once every declaration is known.
             try s.vars.append(s.tmp, .{ .node = node, .owner = owner });
             return;
         };
+        try s.noteDecl(owner, name, .{ .keep_name = false });
         const qualified = try s.qualify(owner, name);
         const container_allowed = s.allowAt(s.lineOf(tree.firstToken(node))) orelse allowed;
         try s.addContainer(container, node, qualified, decl.visib_token != null, container_allowed);
-        try s.walkMembers(container.ast.members, qualified, container_allowed, depth + 1);
+        try s.walkMembers(container.ast.members, qualified, container_allowed);
     }
 
     fn addContainer(s: *FileScan, container: Ast.full.ContainerDecl, decl_node: Node.Index, qualified: []const u8, is_pub: bool, allowed: ?[]const u8) !void {
@@ -321,19 +501,37 @@ const FileScan = struct {
         var fields: std.ArrayList(model.Field) = .empty;
         var methods: u32 = 0;
         var tuple = false;
+        const is_struct = tree.tokenTag(container.ast.main_token) == .keyword_struct;
         for (container.ast.members) |m| {
             if (tree.nodeTag(m) == .fn_decl) methods += 1;
             const field = tree.fullContainerField(m) orelse continue;
-            if (field.ast.tuple_like) {
-                // Tuple fields are named by position; the main token is the type.
+            s.markToken(field.ast.main_token);
+            if (field.ast.type_expr.unwrap()) |t| s.markRange(tree.firstToken(t), tree.lastToken(t));
+            if (is_struct and field.ast.tuple_like) {
+                // Tuple struct fields are named by position; the main token is the type.
                 tuple = true;
                 const type_src = if (field.ast.type_expr.unwrap()) |t| tree.getNodeSource(t) else tree.tokenSlice(field.ast.main_token);
                 const type_text = try cleanText(arena, type_src, field_type_max);
                 try fields.append(arena, .{ .name = try std.fmt.allocPrint(arena, "{d}", .{fields.items.len}), .type = type_text });
                 continue;
             }
-            const type_text = if (field.ast.type_expr.unwrap()) |t| try cleanText(arena, tree.getNodeSource(t), field_type_max) else "";
-            try fields.append(arena, .{ .name = try arena.dupe(u8, identName(tree, field.ast.main_token)), .type = type_text });
+            if (tree.tokenTag(field.ast.main_token) != .identifier) {
+                // A positional field whose type starts with a token like `*`.
+                const type_src = if (field.ast.type_expr.unwrap()) |t| tree.getNodeSource(t) else tree.tokenSlice(field.ast.main_token);
+                try fields.append(arena, .{
+                    .name = try std.fmt.allocPrint(arena, "{d}", .{fields.items.len}),
+                    .type = try cleanText(arena, type_src, field_type_max),
+                });
+                continue;
+            }
+            const name = identName(tree, field.ast.main_token);
+            const type_text = if (field.ast.type_expr.unwrap()) |t| blk: {
+                const src = tree.getNodeSource(t);
+                // Enum tags and untyped-union fields repeat their name as type.
+                if (std.mem.eql(u8, src, name)) break :blk "";
+                break :blk try cleanText(arena, src, field_type_max);
+            } else "";
+            try fields.append(arena, .{ .name = try arena.dupe(u8, name), .type = type_text });
         }
 
         const first = tree.firstToken(decl_node);
@@ -357,25 +555,49 @@ const FileScan = struct {
         return std.fmt.allocPrint(s.b.arena, "{s}.{s}", .{ owner, name });
     }
 
-    /// Resolves every alias declaration, in as many passes as needed for
-    /// aliases declared before what they refer to.
+    fn buildVarIndex(s: *FileScan) !void {
+        const tree = s.tree;
+        for (s.vars.items, 0..) |v, i| {
+            const decl = tree.fullVarDecl(v.node) orelse continue;
+            const name = identName(tree, decl.ast.mut_token + 1);
+            try s.var_index.put(s.tmp, try scopedKey(s.tmp, v.owner, name), @intCast(i));
+        }
+    }
+
+    /// Resolves every alias declaration on demand, in declaration order. A
+    /// recursive lookup resolves dependencies first and breaks cycles.
     fn resolveAliases(s: *FileScan) !void {
         const tree = s.tree;
-        var round: u32 = 0;
-        while (round < max_alias_rounds) : (round += 1) {
-            var changed = false;
-            for (s.vars.items) |*v| {
-                if (v.done) continue;
-                const decl = tree.fullVarDecl(v.node).?;
-                const alias = (try s.aliasOf(decl.ast.init_node.unwrap().?, v.owner)) orelse continue;
-                const name = identName(tree, decl.ast.mut_token + 1);
-                try s.aliases.put(s.tmp, try scopedKey(s.tmp, v.owner, name), alias);
-                if (v.owner.len == 0) try s.file_aliases.put(s.b.arena, try s.b.arena.dupe(u8, name), alias);
-                v.done = true;
-                changed = true;
-            }
-            if (!changed) break;
+        for (s.vars.items, 0..) |_, i| _ = try s.resolveVar(@intCast(i));
+        for (s.vars.items) |v| {
+            if (v.owner.len != 0) continue;
+            const alias = v.resolved orelse continue;
+            const decl = tree.fullVarDecl(v.node).?;
+            const name = identName(tree, decl.ast.mut_token + 1);
+            try s.file_aliases.put(s.b.arena, try s.b.arena.dupe(u8, name), alias);
         }
+    }
+
+    fn resolveVar(s: *FileScan, index: u32) Allocator.Error!?Alias {
+        // Cycles are broken by the `.resolving` mark; every variable is
+        // resolved at most once, so no fixed round limit is needed.
+        const tree = s.tree;
+        const v = &s.vars.items[index];
+        switch (v.state) {
+            .done => return v.resolved,
+            .resolving => return null,
+            .unresolved => {},
+        }
+        v.state = .resolving;
+        const decl = tree.fullVarDecl(v.node).?;
+        const init_node = decl.ast.init_node.unwrap() orelse {
+            v.state = .done;
+            return null;
+        };
+        const alias = try s.aliasOf(init_node, v.owner);
+        v.resolved = alias;
+        v.state = .done;
+        return alias;
     }
 
     /// `@import("x")`, `@import("x").A.B`, `alias.A.B` where `alias` is known,
@@ -393,7 +615,7 @@ const FileScan = struct {
             base = try s.resolveImport(target);
             t = closingParen(tree, t);
         } else if (tree.tokenTag(t) == .identifier) {
-            base = s.lookup(owner, identName(tree, t)) orelse return null;
+            base = (try s.lookup(owner, identName(tree, t))) orelse return null;
         } else return null;
 
         var member: std.ArrayList(u8) = .empty;
@@ -408,16 +630,132 @@ const FileScan = struct {
         return base;
     }
 
-    /// The alias `name` as seen from container `owner`: its own, then its parents'.
-    fn lookup(s: *FileScan, owner: []const u8, name: []const u8) ?Alias {
+    /// The alias `name` as seen from container `owner`: its own declarations
+    /// first, then aliases inherited from an enclosing generic function, then
+    /// its parents'. A declaration that is not an alias shadows outer aliases.
+    fn lookup(s: *FileScan, owner: []const u8, name: []const u8) Allocator.Error!?Alias {
         var scope = owner;
-        var key_buf: [512]u8 = undefined;
         while (true) {
-            const key = std.fmt.bufPrint(&key_buf, "{s}\x00{s}", .{ scope, name }) catch return null;
-            if (s.aliases.get(key)) |a| return a;
+            const key = try scopedKey(s.tmp, scope, name);
+            if (s.var_index.get(key)) |idx| return try s.resolveVar(idx);
+            if (s.inherited_locals.get(scope)) |locals| {
+                if (locals.get(name)) |local| return local;
+            }
+            if (s.scope_decls.get(scope)) |decls| {
+                if (decls.contains(name)) return null;
+            }
             if (scope.len == 0) return null;
-            scope = if (std.mem.lastIndexOfScalar(u8, scope, '.')) |dot| scope[0..dot] else "";
+            scope = parentScope(scope);
         }
+    }
+
+    fn lookupOwned(s: *FileScan, locals: ?*const LocalMap, owner: []const u8, name: []const u8) Allocator.Error!?Alias {
+        if (locals) |map| {
+            if (map.get(name)) |local| return local;
+        }
+        return s.lookup(owner, name);
+    }
+
+    fn collectInheritedLocals(s: *FileScan) !void {
+        const tree = s.tree;
+        for (s.returned_locals_pending.items) |r| {
+            var locals: LocalMap = .empty;
+            var buf: [1]Node.Index = undefined;
+            const proto = tree.fullFnProto(&buf, r.node) orelse continue;
+            var it = proto.iterate(tree);
+            while (it.next()) |param| {
+                const name_tok = param.name_token orelse continue;
+                const name = identName(tree, name_tok);
+                var alias: ?Alias = if (param.type_expr) |t|
+                    try s.typeAlias(r.owner, tree.firstToken(t), tree.lastToken(t))
+                else
+                    null;
+                if (alias) |*a| a.instance = true;
+                try locals.put(s.tmp, name, alias);
+            }
+            try s.collectLocalDecls(r.owner, &locals, r.first, r.last, null);
+            try s.inherited_locals.put(s.tmp, r.qualified, locals);
+        }
+    }
+
+    /// Collects the `const`/`var` declarations at statement starts in a token
+    /// range: names bound to import/type aliases, or null when they shadow an
+    /// outer alias.
+    fn collectLocalDecls(s: *FileScan, owner: []const u8, locals: *LocalMap, first: TokenIndex, last: TokenIndex, exclude: ?[2]TokenIndex) Allocator.Error!void {
+        const tree = s.tree;
+        const tags = tree.tokens.items(.tag);
+        var i = first;
+        while (i + 3 <= last) : (i += 1) {
+            if (exclude) |r| if (i >= r[0] and i <= r[1]) {
+                i = r[1];
+                continue;
+            };
+            const tag = tags[i];
+            if (tag != .keyword_const and tag != .keyword_var) continue;
+            const at_start = i == first or switch (tags[i - 1]) {
+                .semicolon, .l_brace, .r_brace, .colon => true,
+                else => false,
+            };
+            if (!at_start) continue;
+            if (tags[i + 1] != .identifier) continue;
+            const name = identName(tree, i + 1);
+            var alias: ?Alias = null;
+            var rhs_start: ?TokenIndex = null;
+            if (tags[i + 2] == .colon) {
+                const type_first = i + 3;
+                const stop = declStop(tags, type_first, last);
+                if (stop > type_first) {
+                    alias = try s.typeAlias(owner, type_first, stop - 1);
+                    if (alias) |*a| a.instance = true;
+                }
+                if (stop <= last and tags[stop] == .equal and stop + 1 <= last) rhs_start = stop + 1;
+            } else if (tags[i + 2] == .equal and i + 3 <= last) {
+                rhs_start = i + 3;
+            }
+            if (alias == null and rhs_start != null) {
+                alias = try s.rhsAlias(owner, locals, rhs_start.?, last);
+            }
+            try locals.put(s.tmp, name, alias);
+        }
+    }
+
+    /// Alias produced by the right-hand side of a local declaration: an
+    /// import, a copy or member of an existing alias, or an optional/error
+    /// unwrap (`x orelse ...`, `x catch ...`, `x.?`).
+    fn rhsAlias(s: *FileScan, owner: []const u8, locals: *const LocalMap, rhs: TokenIndex, last: TokenIndex) Allocator.Error!?Alias {
+        const tree = s.tree;
+        const tags = tree.tokens.items(.tag);
+        if (isImportCall(tree, rhs, last)) |target| {
+            var alias = try s.resolveImport(target);
+            var t = closingParen(tree, rhs);
+            var member: std.ArrayList(u8) = .empty;
+            while (t + 2 <= last and tags[t + 1] == .period and tags[t + 2] == .identifier) : (t += 2) {
+                if (member.items.len > 0) try member.append(s.b.arena, '.');
+                try member.appendSlice(s.b.arena, identName(tree, t + 2));
+            }
+            alias.member = member.items;
+            return alias;
+        }
+        if (tags[rhs] != .identifier) return null;
+        const base = (try s.lookupOwned(locals, owner, identName(tree, rhs))) orelse return null;
+        if (!base.is_project) return null;
+        if (base.instance) {
+            if (rhs + 2 <= last and tags[rhs + 1] == .period and tags[rhs + 2] == .question_mark) return base;
+            if (rhs + 1 <= last and (tags[rhs + 1] == .keyword_orelse or tags[rhs + 1] == .keyword_catch)) return base;
+            if (rhs + 1 > last or tags[rhs + 1] == .semicolon or tags[rhs + 1] == .comma or tags[rhs + 1] == .r_paren or tags[rhs + 1] == .r_brace) return base;
+            return null;
+        }
+        var member: std.ArrayList(u8) = .empty;
+        try member.appendSlice(s.b.arena, base.member);
+        var t = rhs;
+        while (t + 2 <= last and tags[t + 1] == .period and tags[t + 2] == .identifier) : (t += 2) {
+            if (member.items.len > 0) try member.append(s.b.arena, '.');
+            try member.appendSlice(s.b.arena, identName(tree, t + 2));
+        }
+        if (t + 1 <= last and tags[t + 1] == .l_paren) return null;
+        var out_alias = base;
+        out_alias.member = member.items;
+        return out_alias;
     }
 
     fn resolveImport(s: *FileScan, target: []const u8) !Alias {
@@ -440,13 +778,24 @@ const FileScan = struct {
             const resolved = try s.resolveImport(target);
             const alias = if (i >= 3 and tags[i - 1] == .equal and tags[i - 2] == .identifier) identName(tree, i - 2) else "";
             const line = s.lineOf(i);
+            const allowed = s.allowAt(line);
             try s.imports.append(s.b.arena, .{
                 .alias = alias,
                 .target = target,
                 .resolved = if (resolved.is_project) resolved.file else null,
                 .line = line,
-                .allowed = s.allowAt(line),
+                .allowed = allowed,
             });
+            if (!resolved.is_project and allowed == null and !isStdImport(target)) {
+                const locs = try s.b.arena.alloc(model.Location, 1);
+                locs[0] = .{ .file = s.path, .line = line, .symbol = target };
+                try s.b.findings.append(s.b.arena, .{
+                    .kind = .unresolved_import,
+                    .severity = .@"error",
+                    .message = try std.fmt.allocPrint(s.b.arena, "@import(\"{s}\") does not resolve to a project file; pass --module {s}=PATH (with --module-scope if the name is local to one module)", .{ target, target }),
+                    .locations = locs,
+                });
+            }
         }
     }
 
@@ -462,6 +811,13 @@ const FileScan = struct {
         const first = tree.firstToken(node);
         const line = s.lineOf(first);
         const qualified = try s.qualify(owner, name);
+        const is_export = if (proto.extern_export_inline_token) |t| tree.tokenTag(t) == .keyword_export else false;
+        const private_id = if (proto.visib_token == null and !is_export)
+            try std.fmt.allocPrint(arena, "{s}:{s}", .{ s.path, qualified })
+        else
+            null;
+        try s.noteDecl(owner, name, .{ .private_id = private_id, .keep_name = true });
+        s.markProto(proto);
         try s.b.functions.append(arena, .{
             .id = try std.fmt.allocPrint(arena, "{s}:{s}", .{ s.path, qualified }),
             .name = try arena.dupe(u8, name),
@@ -517,10 +873,10 @@ const FileScan = struct {
             .signature = try cleanText(arena, s.sourceBetween(first, tree.lastToken(proto.ast.proto_node)), signature_max),
             .doc = try s.docBefore(first),
             .tokens = body_last - body_first + 1 - excluded,
-            .calls = try s.calls(proto, p.owner, body_first, body_last),
+            .calls = try s.calls(proto, p.owner, body_first, body_last, p.exclude),
             .allowed = p.allowed,
         });
-        try s.addBody(index, body_first, body_last, p.exclude);
+        try s.addBody(index, p.owner, body_first, body_last, p.exclude);
     }
 
     const Metrics = struct { complexity: u32, depth: u32 };
@@ -529,7 +885,7 @@ const FileScan = struct {
         const tags = s.tree.tokens.items(.tag);
         var m: Metrics = .{ .complexity = 1, .depth = 0 };
         // Which open braces are blocks (counted) and which are literals.
-        var stack: std.bit_set.IntegerBitSet(256) = .initEmpty();
+        var stack: std.bit_set.IntegerBitSet(256) = .empty;
         var open: u32 = 0;
         var depth: u32 = 0;
         var switches: u32 = 0;
@@ -567,23 +923,42 @@ const FileScan = struct {
     }
 
     /// Calls through import aliases: `alias.f(`, `alias.Type.f(`, a local
-    /// `const x = @import(...)`, or a parameter typed `alias.Type`. Names a
-    /// parameter or local shadows are not aliases.
-    fn calls(s: *FileScan, proto: Ast.full.FnProto, owner: []const u8, first: TokenIndex, last: TokenIndex) ![][]const u8 {
+    /// `const x = @import(...)`, or a value typed `alias.Type` (`param.method(`).
+    /// Names a parameter or local shadows are not aliases.
+    fn calls(s: *FileScan, proto: Ast.full.FnProto, owner: []const u8, first: TokenIndex, last: TokenIndex, exclude: ?[2]TokenIndex) ![][]const u8 {
         const tree = s.tree;
         const arena = s.b.arena;
         const tags = tree.tokens.items(.tag);
-        var locals = try s.localAliases(proto, owner, first, last);
+        var locals = try s.localAliases(proto, owner, first, last, exclude);
         defer locals.deinit(s.tmp);
 
         var out: std.ArrayList([]const u8) = .empty;
         var seen: std.StringHashMapUnmanaged(void) = .empty;
         var i = first;
         while (i <= last) : (i += 1) {
+            if (exclude) |r| if (i >= r[0] and i <= r[1]) {
+                i = r[1];
+                continue;
+            };
             if (tags[i] != .identifier or (i > 0 and tags[i - 1] == .period)) continue;
             const name = identName(tree, i);
-            const alias = if (locals.get(name)) |local| (local orelse continue) else (s.lookup(owner, name) orelse continue);
+            const alias = if (locals.get(name)) |local| (local orelse continue) else (try s.lookup(owner, name)) orelse continue;
             if (!alias.is_project) continue;
+
+            if (alias.instance) {
+                // One method segment only: the fields of a value are not calls
+                // into the module that declares its type.
+                if (i + 3 > last or tags[i + 1] != .period or tags[i + 2] != .identifier or tags[i + 3] != .l_paren) continue;
+                const method = identName(tree, i + 2);
+                const target = if (alias.member.len == 0)
+                    try std.fmt.allocPrint(arena, "{s}:{s}", .{ alias.file, method })
+                else
+                    try std.fmt.allocPrint(arena, "{s}:{s}.{s}", .{ alias.file, alias.member, method });
+                const gop = try seen.getOrPut(arena, target);
+                if (!gop.found_existing) try out.append(arena, target);
+                i += 2;
+                continue;
+            }
 
             var path: std.ArrayList(u8) = .empty;
             try path.appendSlice(arena, alias.member);
@@ -602,45 +977,27 @@ const FileScan = struct {
     }
 
     /// Names bound inside a function: null means "shadows an alias".
-    fn localAliases(s: *FileScan, proto: Ast.full.FnProto, owner: []const u8, first: TokenIndex, last: TokenIndex) !std.StringHashMapUnmanaged(?Alias) {
+    fn localAliases(s: *FileScan, proto: Ast.full.FnProto, owner: []const u8, first: TokenIndex, last: TokenIndex, exclude: ?[2]TokenIndex) !LocalMap {
         const tree = s.tree;
-        const tags = tree.tokens.items(.tag);
-        var locals: std.StringHashMapUnmanaged(?Alias) = .empty;
+        var locals: LocalMap = .empty;
 
         var it = proto.iterate(tree);
         while (it.next()) |param| {
             const name_tok = param.name_token orelse continue;
             const name = identName(tree, name_tok);
-            const typed = if (param.type_expr) |t| s.typeAlias(owner, tree.firstToken(t), tree.lastToken(t)) else null;
+            var typed: ?Alias = if (param.type_expr) |t|
+                try s.typeAlias(owner, tree.firstToken(t), tree.lastToken(t))
+            else
+                null;
+            if (typed) |*a| a.instance = true;
             try locals.put(s.tmp, name, typed);
         }
-
-        var i = first;
-        while (i + 3 <= last) : (i += 1) {
-            if (tags[i] != .keyword_const and tags[i] != .keyword_var) continue;
-            if (tags[i + 1] != .identifier) continue;
-            const name = identName(tree, i + 1);
-            var alias: ?Alias = null;
-            if (tags[i + 2] == .equal) {
-                if (isImportCall(tree, i + 3, last)) |target| {
-                    alias = try s.resolveImport(target);
-                    // `@import("x").A.B`
-                    var t = closingParen(tree, i + 3);
-                    var member: std.ArrayList(u8) = .empty;
-                    while (t + 2 <= last and tags[t + 1] == .period and tags[t + 2] == .identifier) : (t += 2) {
-                        if (member.items.len > 0) try member.append(s.b.arena, '.');
-                        try member.appendSlice(s.b.arena, identName(tree, t + 2));
-                    }
-                    alias.?.member = member.items;
-                }
-            }
-            try locals.put(s.tmp, name, alias);
-        }
+        try s.collectLocalDecls(owner, &locals, first, last, exclude);
         return locals;
     }
 
     /// `alias.Type`, `*alias.Type`, `?*const alias.Type`: the alias it names.
-    fn typeAlias(s: *FileScan, owner: []const u8, first: TokenIndex, last: TokenIndex) ?Alias {
+    fn typeAlias(s: *FileScan, owner: []const u8, first: TokenIndex, last: TokenIndex) Allocator.Error!?Alias {
         const tree = s.tree;
         var t = first;
         while (t <= last) : (t += 1) {
@@ -650,26 +1007,27 @@ const FileScan = struct {
             }
         }
         if (t > last or tree.tokenTag(t) != .identifier) return null;
-        var alias = s.lookup(owner, identName(tree, t)) orelse return null;
+        var alias = (try s.lookup(owner, identName(tree, t))) orelse return null;
         if (!alias.is_project) return null;
         var member: std.ArrayList(u8) = .empty;
-        member.appendSlice(s.b.arena, alias.member) catch return null;
+        try member.appendSlice(s.b.arena, alias.member);
         while (t + 2 <= last and tree.tokenTag(t + 1) == .period and tree.tokenTag(t + 2) == .identifier) : (t += 2) {
-            if (member.items.len > 0) member.append(s.b.arena, '.') catch return null;
-            member.appendSlice(s.b.arena, identName(tree, t + 2)) catch return null;
+            if (member.items.len > 0) try member.append(s.b.arena, '.');
+            try member.appendSlice(s.b.arena, identName(tree, t + 2));
         }
         if (t != last) return null;
         alias.member = member.items;
         return alias;
     }
 
-    fn addBody(s: *FileScan, function: u32, first: TokenIndex, last: TokenIndex, exclude: ?[2]TokenIndex) !void {
+    fn addBody(s: *FileScan, function: u32, owner: []const u8, first: TokenIndex, last: TokenIndex, exclude: ?[2]TokenIndex) !void {
         const tree = s.tree;
         const arena = s.b.arena;
         const tags = tree.tokens.items(.tag);
         const n = last - first + 1;
         var hashes: std.ArrayList(u64) = try .initCapacity(arena, n);
         var lines: std.ArrayList(u32) = try .initCapacity(arena, n);
+        var hash_tokens: std.ArrayList(TokenIndex) = try .initCapacity(s.tmp, n);
         var i = first;
         while (i <= last) : (i += 1) {
             if (exclude) |r| if (i >= r[0] and i <= r[1]) {
@@ -678,7 +1036,7 @@ const FileScan = struct {
             };
             const h: u64 = switch (tags[i]) {
                 .doc_comment, .container_doc_comment => continue,
-                .identifier => s.identHash(i),
+                .identifier => s.identHash(owner, i),
                 .builtin => textHash(tree.tokenSlice(i)),
                 .number_literal => 0x2d,
                 .string_literal, .multiline_string_literal_line => 0x3d,
@@ -687,29 +1045,60 @@ const FileScan = struct {
             };
             hashes.appendAssumeCapacity(h);
             lines.appendAssumeCapacity(s.lineOf(i));
+            hash_tokens.appendAssumeCapacity(i);
         }
-        try s.b.bodies.append(arena, .{ .function = function, .hashes = hashes.items, .lines = lines.items });
+
+        // Map the file's if/switch token ranges onto body hash indices.
+        var regions: std.ArrayList([2]u32) = .empty;
+        const file_regions = s.code_regions.items;
+        var reg_i: usize = 0;
+        var active: ?u32 = null;
+        for (hash_tokens.items, 0..) |tok, hi| {
+            while (reg_i < file_regions.len and file_regions[reg_i][1] < tok) : (reg_i += 1) {
+                if (active) |st| {
+                    try regions.append(arena, .{ st, @intCast(hi - 1) });
+                    active = null;
+                }
+            }
+            const inside = reg_i < file_regions.len and
+                file_regions[reg_i][0] <= tok and tok <= file_regions[reg_i][1];
+            if (inside) {
+                if (active == null) active = @intCast(hi);
+            } else if (active) |st| {
+                try regions.append(arena, .{ st, @intCast(hi - 1) });
+                active = null;
+            }
+        }
+        if (active) |st| {
+            try regions.append(arena, .{ st, @intCast(hash_tokens.items.len - 1) });
+        }
+
+        try s.b.bodies.append(arena, .{
+            .function = function,
+            .hashes = hashes.items,
+            .lines = lines.items,
+            .regions = regions.items,
+        });
     }
 
-    /// Fields, methods and enum tags (after a dot), file-scope names and
-    /// primitive types keep their name; locals and parameters don't.
-    fn identHash(s: *FileScan, i: TokenIndex) u64 {
+    /// Fields, methods and enum tags (after a dot) and primitive types keep
+    /// their name; declarations keep their name or their private identity;
+    /// locals and parameters don't.
+    fn identHash(s: *FileScan, owner: []const u8, i: TokenIndex) u64 {
         const tree = s.tree;
         const name = identName(tree, i);
         const after_dot = i > 0 and tree.tokenTag(i - 1) == .period;
-        if (after_dot or s.file_names.contains(name) or std.zig.primitives.isPrimitive(name)) return textHash(name);
+        if (after_dot or std.zig.primitives.isPrimitive(name)) return textHash(name);
+        if (s.lookupDecl(owner, name)) |decl| {
+            if (!decl.keep_name) return 0x1d;
+            if (decl.private_id) |id| return textHash(id);
+            return textHash(name);
+        }
         return 0x1d;
     }
 
     fn countIdents(s: *FileScan) !void {
-        const tree = s.tree;
-        const tags = tree.tokens.items(.tag);
-        for (tags, 0..) |tag, i| {
-            if (tag != .identifier) continue;
-            const prev: std.zig.Token.Tag = if (i > 0) tags[i - 1] else .invalid;
-            const next: std.zig.Token.Tag = if (i + 1 < tags.len) tags[i + 1] else .eof;
-            try s.b.noteIdent(identName(tree, @intCast(i)), prev, next);
-        }
+        try countNamesInTags(s.b, FileCtx{ .s = s });
     }
 
     // ---- comments and annotations ---------------------------------------
@@ -760,12 +1149,14 @@ const FileScan = struct {
         return s.allow_at[line];
     }
 
-    /// Value of `@atlas <key> <value>` in the file's `//!` header.
+    /// Value of `@atlas <key> <value>` in the file's leading `//!` tokens
+    /// (never in nested container docs or multiline strings).
     fn headerAnnotation(s: *FileScan, key: []const u8) ?[]const u8 {
-        for (1..s.line_starts.len + 1) |line| {
-            const text = std.mem.trimStart(u8, s.lineText(@intCast(line)), " \t");
-            if (!std.mem.startsWith(u8, text, "//!")) continue;
-            if (annotationIn(text, key)) |v| return v;
+        const tree = s.tree;
+        const tags = tree.tokens.items(.tag);
+        for (tags, 0..) |tag, i| {
+            if (tag != .container_doc_comment) break;
+            if (annotationIn(tree.tokenSlice(@intCast(i)), key)) |v| return v;
         }
         return null;
     }
@@ -852,21 +1243,216 @@ fn opensBlock(prev: std.zig.Token.Tag) bool {
     };
 }
 
-/// The line where brace and paren nesting first goes past `max_nesting`.
-fn tooDeep(source: [:0]const u8) ?u32 {
+const Deep = struct { line: u32, note: []const u8 };
+
+/// Where nesting goes past the limits: bracket nesting (`max_nesting`), or
+/// else-if chains and prefix-operator runs that would recurse the parser
+/// beyond even the larger parser stack.
+fn tooDeep(source: [:0]const u8) ?Deep {
     var tokenizer = std.zig.Tokenizer.init(source);
     var depth: u32 = 0;
+    var chain: u32 = 0;
+    var prefix_run: u32 = 0;
+    var prev_else = false;
     while (true) {
         const tok = tokenizer.next();
+        if (tok.tag == .eof) return null;
+        const line: u32 = @intCast(std.mem.countScalar(u8, source[0..tok.loc.start], '\n') + 1);
         switch (tok.tag) {
-            .eof => return null,
             .l_brace, .l_paren, .l_bracket => {
                 depth += 1;
-                if (depth > max_nesting) return @intCast(std.mem.countScalar(u8, source[0..tok.loc.start], '\n') + 1);
+                if (depth > max_nesting) {
+                    return .{ .line = line, .note = "nested more than 200 levels deep; not analysed" };
+                }
             },
+            .r_brace, .r_paren, .r_bracket => depth -|= 1,
+            .question_mark, .asterisk, .bang => {
+                prefix_run += 1;
+                if (prefix_run > max_parser_depth) {
+                    return .{ .line = line, .note = "prefix operators nested too deep; not analysed" };
+                }
+            },
+            else => prefix_run = 0,
+        }
+        if (tok.tag != .question_mark and tok.tag != .asterisk and tok.tag != .bang) prefix_run = 0;
+        if (prev_else and tok.tag == .keyword_if) {
+            chain += 1;
+            if (chain > max_parser_depth) {
+                return .{ .line = line, .note = "else-if chain too deep; not analysed" };
+            }
+        }
+        prev_else = tok.tag == .keyword_else;
+        if (tok.tag == .semicolon or tok.tag == .l_brace or tok.tag == .r_brace) chain = 0;
+    }
+}
+
+fn parentScope(scope: []const u8) []const u8 {
+    return if (std.mem.lastIndexOfScalar(u8, scope, '.')) |dot| scope[0..dot] else "";
+}
+
+fn isStdImport(target: []const u8) bool {
+    return std.mem.eql(u8, target, "std") or
+        std.mem.eql(u8, target, "builtin") or
+        std.mem.eql(u8, target, "root");
+}
+
+/// End of the type expression starting at `start`: the first `=`, `;`, `,`
+/// or closing bracket at its own nesting depth, or `last + 1`.
+fn declStop(tags: []const std.zig.Token.Tag, start: TokenIndex, last: TokenIndex) TokenIndex {
+    var depth: u32 = 0;
+    var t = start;
+    while (t <= last) : (t += 1) {
+        switch (tags[t]) {
+            .l_brace, .l_paren, .l_bracket => depth += 1,
+            .r_brace, .r_paren, .r_bracket => {
+                if (depth == 0) return t;
+                depth -= 1;
+            },
+            .equal, .semicolon, .comma => if (depth == 0) return t,
+            else => {},
+        }
+    }
+    return if (last == std.math.maxInt(TokenIndex)) last else last + 1;
+}
+
+fn startsNonTypeAfterColon(next: std.zig.Token.Tag) bool {
+    return switch (next) {
+        .l_brace, .l_paren, .keyword_while, .keyword_for, .keyword_switch => true,
+        else => false,
+    };
+}
+
+fn isTypeTerminator(tag: std.zig.Token.Tag) bool {
+    return switch (tag) {
+        .comma, .semicolon, .equal, .r_paren, .r_brace, .r_bracket => true,
+        else => false,
+    };
+}
+
+fn isReturnTypeTerminator(tag: std.zig.Token.Tag, prev: std.zig.Token.Tag) bool {
+    return switch (tag) {
+        .semicolon, .equal, .comma, .r_paren, .r_brace, .r_bracket => true,
+        .l_brace => prev != .keyword_error and prev != .keyword_struct and prev != .keyword_enum and prev != .keyword_union and prev != .keyword_opaque,
+        else => false,
+    };
+}
+
+/// Counts identifiers used as values in a token stream, skipping declarations,
+/// type positions, field designators and (for scanned files) tokens marked as
+/// syntax. `bare` records names handed around as standalone values.
+fn countNamesInTags(b: *Builder, ctx: anytype) !void {
+    const n = ctx.len();
+    if (n == 0) return;
+    var depth: u32 = 0;
+    var type_depths: [64]u32 = undefined;
+    var type_len: usize = 0;
+    var pending_fn = false;
+    var fn_param_depth: ?u32 = null;
+    var return_depth: ?u32 = null;
+
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const tag = ctx.tag(i);
+        const prev: std.zig.Token.Tag = if (i > 0) ctx.tag(i - 1) else .invalid;
+        const next: std.zig.Token.Tag = if (i + 1 < n) ctx.tag(i + 1) else .eof;
+
+        if (return_depth) |rd| {
+            if (depth == rd and isReturnTypeTerminator(tag, prev)) return_depth = null;
+        }
+        while (type_len > 0 and type_depths[type_len - 1] == depth and isTypeTerminator(tag)) {
+            type_len -= 1;
+        }
+
+        if (tag == .keyword_fn and type_len == 0 and return_depth == null) {
+            pending_fn = true;
+        }
+        if (pending_fn and tag == .l_paren) {
+            fn_param_depth = depth + 1;
+            pending_fn = false;
+        }
+        if (tag == .r_paren) {
+            if (fn_param_depth) |p| {
+                if (depth == p) {
+                    fn_param_depth = null;
+                    return_depth = depth - 1;
+                }
+            }
+        }
+
+        if (tag == .identifier) {
+            const declared = prev == .keyword_const or prev == .keyword_var or
+                prev == .keyword_fn or prev == .keyword_test or next == .colon;
+            const designator = prev == .period and next == .equal;
+            const in_type = type_len > 0;
+            const in_return = if (return_depth) |rd| depth >= rd else false;
+            const name = ctx.name(i);
+            if (!declared and !designator and !in_type and !in_return and !ctx.isNonValue(i) and
+                !std.zig.primitives.isPrimitive(name))
+            {
+                const gop = try b.names.counts.getOrPut(b.arena, name);
+                if (!gop.found_existing) {
+                    gop.key_ptr.* = try b.arena.dupe(u8, name);
+                    gop.value_ptr.* = 1;
+                } else {
+                    gop.value_ptr.* += 1;
+                }
+                const accessed = prev == .period or next == .period or next == .l_paren;
+                if (!accessed) {
+                    const bgop = try b.names.bare.getOrPut(b.arena, name);
+                    if (!bgop.found_existing) {
+                        bgop.key_ptr.* = try b.arena.dupe(u8, name);
+                        bgop.value_ptr.* = {};
+                    }
+                }
+            }
+        }
+
+        if (tag == .colon) {
+            if (type_len < type_depths.len and
+                !startsNonTypeAfterColon(next) and
+                prev != .keyword_break and prev != .keyword_continue)
+            {
+                type_depths[type_len] = depth;
+                type_len += 1;
+            }
+        }
+
+        switch (tag) {
+            .l_brace, .l_paren, .l_bracket => depth += 1,
             .r_brace, .r_paren, .r_bracket => depth -|= 1,
             else => {},
         }
+    }
+}
+
+/// Parses on a thread with a large stack; std's parser recurses per nested
+/// expression, beyond what the default stack holds for extreme sources.
+fn parseSource(gpa: Allocator, source: [:0]const u8) Allocator.Error!Ast {
+    if (comptime builtin.single_threaded) {
+        return parseInProcess(gpa, source);
+    } else {
+        const Worker = struct {
+            gpa: Allocator,
+            source: [:0]const u8,
+            result: ?Allocator.Error!Ast = null,
+
+            fn run(w: *@This()) void {
+                w.result = parseInProcess(w.gpa, w.source);
+            }
+        };
+        var worker: Worker = .{ .gpa = gpa, .source = source };
+        const thread = std.Thread.spawn(.{ .stack_size = parse_stack_size }, Worker.run, .{&worker}) catch
+            return parseInProcess(gpa, source);
+        thread.join();
+        return worker.result.?;
+    }
+}
+
+fn parseInProcess(gpa: Allocator, source: [:0]const u8) Allocator.Error!Ast {
+    if (comptime @hasDecl(Ast, "ParseOptions")) {
+        return Ast.parse(gpa, source, .{ .recover = true, .mode = .zig });
+    } else {
+        return Ast.parse(gpa, source, .zig);
     }
 }
 
@@ -972,7 +1558,10 @@ test "clean text keeps valid UTF-8 when it cuts" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const cut = try cleanText(arena, "a" ++ "é" ** 100, 160);
+    var long: std.ArrayList(u8) = .empty;
+    try long.append(arena, 'a');
+    for (0..100) |_| try long.appendSlice(arena, "é");
+    const cut = try cleanText(arena, long.items, 160);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cut));
     try std.testing.expect(std.mem.endsWith(u8, cut, "…"));
     try std.testing.expectEqualStrings("caf? ok", try cleanText(arena, "caf\xe9   ok", 80));

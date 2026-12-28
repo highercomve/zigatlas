@@ -175,7 +175,7 @@ const Checker = struct {
     /// point down (or sideways) the configured layers is only there because
     /// one directory holds files of several layers, so it is not reported.
     fn dirCycles(c: *Checker) !void {
-        var dirs: std.StringArrayHashMapUnmanaged(void) = .empty;
+        var dirs: std.array_hash_map.String(void) = .empty;
         for (c.files) |f| try dirs.put(c.arena, f.dir, {});
         const n = dirs.count();
         var edges = try c.arena.alloc(std.ArrayList(u32), n);
@@ -288,7 +288,7 @@ const Checker = struct {
         for (functions) |f| {
             if (!f.is_pub or f.is_export or f.is_extern or f.allowed != null or roots.contains(f.file)) continue;
             if (isStdHook(f.name)) continue;
-            if ((names.counts.get(f.name) orelse 0) > 1) continue;
+            if ((names.counts.get(f.name) orelse 0) > 0) continue;
             if (f.owner.len > 0 and reflected.contains(try std.fmt.allocPrint(c.arena, "{s}:{s}", .{ f.file, f.owner }))) continue;
             try c.add(.unused_pub, .info, try c.one(.{ .file = f.file, .line = f.line, .end_line = f.end_line, .symbol = f.id }), "{s} is public but its name appears nowhere else in the project; if nothing outside calls it, delete it or make it private", .{f.id});
         }
@@ -515,7 +515,7 @@ const Tarjan = struct {
 
 fn runOn(arena: Allocator, cfg: *const Config, files: []const [2][]const u8) ![]const model.Finding {
     var b = scan.Builder.init(arena, cfg);
-    for (files) |f| try b.addFile(f[0], try arena.dupeZ(u8, f[1]));
+    for (files) |f| try b.addFile(f[0], try arena.dupeSentinel(u8, f[1], 0));
     try b.resolveCalls();
     try run(arena, cfg, b.files.items, b.functions.items, b.containers.items, &b.names, &b.findings);
     return b.findings.items;
