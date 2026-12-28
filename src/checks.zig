@@ -59,7 +59,7 @@ pub fn memoryLeads(arena: Allocator, leads: []const scan.MemoryLead, findings: *
             // Never "add an errdefer" and no more: one that is still active
             // after somebody else frees the memory frees it twice.
             .missing_errdefer => if (lead.storing)
-                try std.fmt.allocPrint(arena, "`{s}` leaks if the call on line {d} fails, which only takes it over on success; free it when that call fails, or make room first and add it with the `AssumeCapacity` call. An `errdefer` still active after that call would free it twice", .{ lead.name, lead.other_line })
+                try std.fmt.allocPrint(arena, "`{s}` leaks if the call on line {d} fails, which only takes it over on success; free it when that call fails, or, for a container, make room first and add it with the `AssumeCapacity` call. An `errdefer` still active after that call would free it twice", .{ lead.name, lead.other_line })
             else
                 try std.fmt.allocPrint(arena, "`{s}` leaks if line {d} returns an error: nothing has freed it or taken it over by then. Free it on that path, e.g. `errdefer {s}.{s}({s});`, but not twice: the `errdefer` must replace other frees and go out of scope before anything else owns `{s}`. If the allocator is an arena, `@atlas allow` it", .{ lead.name, lead.other_line, lead.allocator, lead.release, lead.name, lead.name }),
             .returns_freed => try std.fmt.allocPrint(arena, "`{s}` is returned, but the `defer` on line {d} frees it first; return a copy, or free it only on errors", .{ lead.name, lead.other_line }),

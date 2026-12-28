@@ -275,7 +275,7 @@ const Function = struct {
             local.declared;
         // Only the type itself, `std.ArrayList` in `std.ArrayList(u8).empty`: a
         // struct may well have a list in one of its fields.
-        var t = tree.firstToken(declared);
+        var t = tree.firstToken(ungrouped(tree, declared));
         while (true) : (t += 1) switch (tree.tokenTag(t)) {
             .identifier => if (isOneOf(tree.tokenSlice(t), &list_types)) return true,
             .period, .asterisk, .keyword_try => {},
@@ -623,11 +623,15 @@ const Tracker = struct {
             if (tree.fullWhile(node)) |full| if (full.error_token) |e| {
                 t.caught = tree.tokenSlice(e);
             };
-            if (tree.fullFor(node)) |full| for (full.ast.inputs) |input| {
-                // `for ([_][]u8{ x, y }) |s|` gives it a second name.
-                if (isArrayLiteral(tree, input) and try t.eval(input)) t.move();
-            };
-            try walk.eachChild(tree, node, t);
+            // Each part once: nested ones would double the work per level.
+            if (tree.fullFor(node)) |full| {
+                for (full.ast.inputs) |input| {
+                    // `for ([_][]u8{ x, y }) |s|` gives it a second name.
+                    if (try t.eval(input) and isArrayLiteral(tree, input)) t.move();
+                }
+                try t.visit(full.ast.then_expr);
+                if (full.ast.else_expr.unwrap()) |e| try t.visit(e);
+            } else try walk.eachChild(tree, node, t);
             t.join(before);
             return false;
         }
@@ -691,11 +695,15 @@ const Tracker = struct {
             part = try t.eval(on);
             if (part and (t.deferred or isOneOf(name, &release_methods))) t.move();
         }
-        if (!try t.any(call.ast.params)) return if (part) .part else .done;
-        if (isOneOf(name, &copy_methods)) {
+        var held = false;
+        var listed = false;
+        for (call.ast.params) |param| if (try t.eval(param)) {
+            held = true;
             // `dupe(*T, &.{x})`
-            for (call.ast.params) |param| if (isArrayLiteral(t.tree, param) and try t.eval(param)) return .stored;
-        }
+            if (isArrayLiteral(t.tree, param)) listed = true;
+        };
+        if (!held) return if (part) .part else .done;
+        if (listed and isOneOf(name, &copy_methods)) return .stored;
         if (isOneOf(name, &borrow_methods)) return .done;
         if (isOneOf(name, &store_methods)) return .stored;
         t.move();
@@ -766,12 +774,13 @@ const Tracker = struct {
         return try t.evalCall(call);
     }
 
-    /// `x.a.b` or `x[1].c`: a place inside the memory.
+    /// `x.a.b`, `x.*.a` or `x[1].c`: a place inside the memory.
     fn isPartOf(t: *Tracker, node: Node.Index) bool {
         const tree = t.tree;
         var n = node;
         while (true) switch (tree.nodeTag(n)) {
-            .field_access => n = tree.nodeData(n).node_and_token[0],
+            .deref => n = tree.nodeData(n).node,
+            .grouped_expression, .field_access => n = tree.nodeData(n).node_and_token[0],
             .array_access => n = tree.nodeData(n).node_and_node[0],
             else => return tree.nodeTag(n) == .identifier and std.mem.eql(u8, tree.getNodeSource(n), t.name),
         };
@@ -1017,6 +1026,7 @@ test "missing_errdefer: freed, handed over or arena memory is not reported" {
         "const x = try gpa.create(T); errdefer { defer log(); x.giveBack(); } try check(); return x;",
         // Reachable through a part of it, a second name or its own method.
         "const x = try gpa.create(T); q.list.append(&x.node); try check();",
+        "const x = try gpa.create(T); q.head = &x.*.node; try check();",
         "const x = try gpa.alloc(u8, 4); q.a, q.b = .{ x, 1 }; try check();",
         "const x = try gpa.alloc(u8, 4); const a, const c = .{ x, 1 }; try check(); return .{ a, c };",
         "const x = try gpa.create(T); q.setHandler(x.handler()); try check();",
@@ -1043,6 +1053,7 @@ test "returns_freed: what a defer frees is reported, copies and arenas are not" 
     try expectLeads(&.{"returns_freed x"}, "const x = try gpa.alloc(u8, 4); defer { gpa.free(\n x,\n ); } return .{ x, 1 };");
     try expectLeads(&.{"returns_freed x"}, "const x = try gpa.alloc(u8, arena_len); defer gpa.free(x); return x;");
     try expectLeads(&.{"returns_freed out.items"}, "var out = try std.ArrayList(u8).initCapacity(gpa, 4); defer out.deinit(gpa); return out.items;");
+    try expectLeads(&.{"returns_freed out.items"}, "var out = (std.ArrayList(u8).empty); defer out.deinit(gpa); return out.items;");
     try expectLeads(&.{"returns_freed self.buf"}, "defer gpa.free(self.buf); if (a) return self.buf;");
 
     const fine = [_][]const u8{
@@ -1116,4 +1127,10 @@ test "long chains don't overflow the stack" {
     // The parser takes these in a loop, so nothing before us bounds them.
     try expectLeads(&.{}, "const x = a" ++ " catch a" ** 20_000 ++ "; return a" ++ " catch a" ** 20_000 ++ ";");
     try expectLeads(&.{}, "const x = try gpa.alloc(u8, 4); y = a" ++ " ++ a" ** 20_000 ++ "; try check(); return x;");
+}
+
+test "nested literals are followed once per level" {
+    // Following a part twice would take 2^40 steps here.
+    try expectLeads(&.{"missing_errdefer x"}, "const x = try gpa.create(T); _ = gpa.dupe(*T, " ++ "&.{ y, gpa.dupe(*T, " ** 40 ++ "z" ++ ") }" ** 40 ++ "); try check(); return x;");
+    try expectLeads(&.{"missing_errdefer x"}, "const x = try gpa.create(T); " ++ "for ([_]u8{ b: { " ** 40 ++ "g();" ++ " break :b 1; } }) |_| {}" ** 40 ++ " try check(); return x;");
 }
