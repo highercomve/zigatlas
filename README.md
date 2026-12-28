@@ -42,7 +42,8 @@ The three memory findings are warnings, so `--check` alone doesn't fail on
 them; `--check warn` does. Memory from an arena is never reported: an allocator
 counts as one when its name or type contains `arena` (or is a
 `FixedBufferAllocator`), when it was made from one in the same function, when it
-is `b.allocator` or `owner.allocator` (a `std.Build`), or when `Options.arenas` (`--arena NAME`) lists its name.
+is `b.allocator` or `step.owner.allocator` (a `std.Build`, going by the names),
+or when `Options.arenas` (`--arena NAME`) lists its name.
 
 ## Use it in a project
 
@@ -153,7 +154,10 @@ can't tell. They don't know a plain `Allocator` parameter is an arena unless its
 name says so, don't follow a value once it has a second name or was passed to a
 function they don't know, and don't cover allocations assigned straight to a
 field or inside a struct literal, or the bodies of `test` blocks. An
-`errdefer if (owned) ...` counts as cleanup, whatever its condition. No memory
+`errdefer if (owned) ...` counts as cleanup, whatever its condition, and a
+`@cmpxchg` as handing the memory over, also when it fails. A method of the value
+itself (`x.linkInto(&list)`) is only taken for a release by its name (`deinit`,
+`release`, ...); mute the line if it is one under another name. No memory
 finding is not proof of no memory bug: keep testing with
 `std.testing.allocator` and `std.testing.checkAllAllocationFailures`.
 
