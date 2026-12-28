@@ -42,7 +42,7 @@ pub fn run(
     try c.parseErrors();
     try c.layers();
     try c.fileCycles();
-    try c.dirCycles();
+    try c.dirCycles(functions);
     try c.hotspots(functions);
     try c.unusedPub(functions, containers, names);
     try c.duplicateShapes(containers);
@@ -56,7 +56,7 @@ pub fn sortFindings(findings: []model.Finding) void {
 
 fn findingOrder(_: void, a: model.Finding, b: model.Finding) bool {
     if (a.severity != b.severity) return a.severity.rank() > b.severity.rank();
-    if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+    if (a.kind != b.kind) return model.enumToInt(a.kind) < model.enumToInt(b.kind);
     if (a.locations.len != b.locations.len) return a.locations.len > b.locations.len;
     if (a.locations.len == 0) return false;
     const la = a.locations[0];
@@ -172,16 +172,17 @@ const Checker = struct {
     }
 
     /// Directories that import each other in a loop. A loop whose imports all
-    /// point down (or sideways) the configured layers is only there because
-    /// one directory holds files of several layers, so it is not reported.
-    fn dirCycles(c: *Checker) !void {
+    /// point strictly down the configured layers is only there because one
+    /// directory holds files of several layers, so it is not reported. A
+    /// parent `mod.zig` that only re-exports its children is skipped too.
+    fn dirCycles(c: *Checker, functions: []const model.Function) !void {
         var dirs: std.array_hash_map.String(void) = .empty;
         for (c.files) |f| try dirs.put(c.arena, f.dir, {});
         const n = dirs.count();
         var edges = try c.arena.alloc(std.ArrayList(u32), n);
         for (edges) |*e| e.* = .empty;
         // An example import of each directory edge, to point at, and whether
-        // any import on that edge goes up a layer or leaves the layers.
+        // any import on that edge goes up a layer, stays level or leaves them.
         const Edge = struct { example: model.Location, suspect: bool };
         var edge_info: std.AutoHashMapUnmanaged([2]u32, Edge) = .empty;
         for (c.files) |f| {
@@ -191,7 +192,7 @@ const Checker = struct {
                 const target = c.fileOf(imp.resolved orelse continue);
                 const to: u32 = @intCast(dirs.getIndex(target.dir).?);
                 if (from == to) continue;
-                const suspect = c.upward(f, target) or !c.layered(f) or !c.layered(target);
+                const suspect = c.suspectDirEdge(f, target, functions);
                 const gop = try edge_info.getOrPut(c.arena, .{ from, to });
                 if (gop.found_existing) {
                     if (suspect and !gop.value_ptr.suspect) gop.value_ptr.* = .{ .example = .{ .file = f.path, .line = imp.line, .symbol = target.path }, .suspect = true };
@@ -218,8 +219,39 @@ const Checker = struct {
                 }
             }
             if (!suspect) continue;
-            try c.add(.import_cycle, .warn, locs.items, "directories depend on each other in a loop ({s}); the imports listed go up a layer or leave the layers, pick which side is lower and make them point down", .{list.items});
+            if (c.cfg.layers.len == 0) {
+                try c.add(.import_cycle, .warn, locs.items, "directories depend on each other in a loop ({s}); break the loop and make the dependency one-way", .{list.items});
+            } else {
+                try c.add(.import_cycle, .warn, locs.items, "directories depend on each other in a loop ({s}); the imports listed go up a layer, stay in the same one or leave the layers, pick which side is lower and make them point down", .{list.items});
+            }
         }
+    }
+
+    fn suspectDirEdge(c: *Checker, from: model.File, to: model.File, functions: []const model.Function) bool {
+        const from_i = c.cfg.layerIndex(from.layer orelse "") orelse null;
+        const to_i = c.cfg.layerIndex(to.layer orelse "") orelse null;
+        if (from_i != null and to_i != null and to_i.? > from_i.?) return false;
+        if (c.isParentReexport(from, to, functions)) return false;
+        return true;
+    }
+
+    /// A directory's `mod.zig` that has no functions and only imports files
+    /// below its own directory is a re-export shell, not a real dependency.
+    fn isParentReexport(c: *Checker, from: model.File, to: model.File, functions: []const model.Function) bool {
+        _ = c;
+        if (!std.mem.eql(u8, std.fs.path.basename(from.path), "mod.zig")) return false;
+        const parent = std.fs.path.dirnamePosix(to.dir) orelse ".";
+        if (!std.mem.eql(u8, parent, from.dir) and !std.mem.startsWith(u8, to.dir, from.dir)) return false;
+        for (functions) |f| {
+            if (std.mem.eql(u8, f.file, from.path)) return false;
+        }
+        var children: usize = 0;
+        for (from.imports) |imp| {
+            const resolved = imp.resolved orelse continue;
+            if (!config.pathHasPrefix(resolved, from.dir) or std.mem.eql(u8, resolved, from.path)) return false;
+            children += 1;
+        }
+        return children > 0;
     }
 
     // ---- functions ----------------------------------------------------
@@ -262,7 +294,10 @@ const Checker = struct {
             const ti = c.index.get(call[0..colon]) orelse continue;
             const to = c.files[ti].layer orelse continue;
             const to_i = cfg.layerIndex(to) orelse continue;
-            if (to_i == li or to_i == cfg.layers.len - 1) continue;
+            if (to_i == li) continue;
+            // The lowest layer holds helpers and primitives; with only two
+            // layers the other one is the real core, so keep its calls.
+            if (cfg.layers.len >= 3 and to_i == cfg.layers.len - 1) continue;
             try core.append(c.arena, call);
         }
         if (core.items.len == 0) return;
@@ -574,14 +609,36 @@ test "a directory loop whose imports all point down the layers is not reported" 
         .{ .name = "top", .paths = &.{ "src/main.zig", "src/app" } },
         .{ .name = "base", .paths = &.{"src/util.zig"} },
     } };
-    // src/ holds a top file and a base file: src -> src/app -> src is a
-    // directory loop, but every import points down.
+    // src/ holds a top mod.zig that only re-exports src/app and a base
+    // util.zig: src -> src/app -> src is a directory loop, but the parent is
+    // a re-export and the other import points down.
     const findings = try runOn(arena_state.allocator(), &cfg, &.{
-        .{ "src/main.zig", "const app = @import(\"app/run.zig\");\n" },
+        .{ "src/mod.zig", "pub const app = @import(\"app/run.zig\");\n" },
         .{ "src/app/run.zig", "const util = @import(\"../util.zig\");\n" },
         .{ "src/util.zig", "" },
     });
     try std.testing.expectEqual(@as(usize, 0), countKind(findings, .import_cycle));
+}
+
+test "same-layer directory tangles are reported with and without layers" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const files = [_][2][]const u8{
+        .{ "src/app/main.zig", "" },
+        .{ "src/net/a/w.zig", "" },
+        .{ "src/net/a/x.zig", "const y = @import(\"../b/y.zig\");\n" },
+        .{ "src/net/b/y.zig", "const w = @import(\"../a/w.zig\");\n" },
+    };
+    const layered_cfg: Config = .{ .layers = &.{
+        .{ .name = "app", .paths = &.{"src/app"} },
+        .{ .name = "net", .paths = &.{"src/net"} },
+    } };
+    const layered = try runOn(arena_state.allocator(), &layered_cfg, &files);
+    try std.testing.expectEqual(@as(usize, 1), countKind(layered, .import_cycle));
+    try std.testing.expect(std.mem.indexOf(u8, layered[0].message, "stay in the same one") != null);
+    const plain = try runOn(arena_state.allocator(), &.{}, &files);
+    try std.testing.expectEqual(@as(usize, 1), countKind(plain, .import_cycle));
+    try std.testing.expect(std.mem.indexOf(u8, plain[0].message, "break the loop") != null);
 }
 
 const frontend: Config = .{
@@ -613,6 +670,41 @@ test "thick_frontend: a parser calling only a base helper is not" {
         .{ "src/util.zig", "pub fn trim(n: u32) u32 { return n; }\n" },
     });
     try std.testing.expectEqual(@as(usize, 0), countKind(findings, .thick_frontend));
+}
+
+test "thick_frontend: two layers count calls to the other layer as core" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{
+        .layers = &.{
+            .{ .name = "cli", .paths = &.{"src/cli"}, .thin = true },
+            .{ .name = "core", .paths = &.{"src/core"} },
+        },
+        .thin_max_complexity = 3,
+    };
+    const findings = try runOn(arena_state.allocator(), &cfg, &.{
+        .{ "src/cli/main.zig", "const core = @import(\"../core/svc.zig\");\nfn handle(svc: *core.Service, a: u32) void {\n    var n: u32 = 0;\n    " ++ branchy ++ "\n    svc.charge(n);\n}\n" },
+        .{ "src/core/svc.zig", "pub const Service = struct {\n    pub fn charge(self: *Service, n: u32) void { _ = self; _ = n; }\n};\n" },
+    });
+    try std.testing.expectEqual(@as(usize, 1), countKind(findings, .thick_frontend));
+}
+
+test "thick_frontend: field methods are not core calls; optional locals still are" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const field_only = try runOn(arena_state.allocator(), &frontend, &.{
+        .{ "src/cli/main.zig", "const core = @import(\"../core/svc.zig\");\nfn parse(cfg: *core.Config, a: u32) void {\n    var n: u32 = 0;\n    " ++ branchy ++ "\n    cfg.names.append(a);\n}\n" },
+        .{ "src/core/svc.zig", "const std = @import(\"std\");\npub const Config = struct { names: std.ArrayList(u32) };\n" },
+        .{ "src/util.zig", "" },
+    });
+    try std.testing.expectEqual(@as(usize, 0), countKind(field_only, .thick_frontend));
+
+    const optional = try runOn(arena_state.allocator(), &frontend, &.{
+        .{ "src/cli/main.zig", "const core = @import(\"../core/svc.zig\");\nfn handleOpt(svc: ?*core.Service, a: u32) void {\n    var n: u32 = 0;\n    " ++ branchy ++ "\n    const s = svc orelse return;\n    s.charge(n);\n}\n" },
+        .{ "src/core/svc.zig", "pub const Service = struct {\n    pub fn charge(self: *Service, n: u32) void { _ = self; _ = n; }\n};\n" },
+        .{ "src/util.zig", "" },
+    });
+    try std.testing.expectEqual(@as(usize, 1), countKind(optional, .thick_frontend));
 }
 
 test "unused_pub: an unused function is reported; std hooks, uses elsewhere and extern are not" {
@@ -653,6 +745,57 @@ test "unused_pub: a namespace handed around as a value is used by reflection; on
     }});
     try std.testing.expectEqual(@as(usize, 1), countKind(findings, .unused_pub));
     try std.testing.expectEqualStrings("src/app.zig:Helpers.neverCalled", findings[0].locations[0].symbol);
+}
+
+test "unused_pub: type positions and field designators are not reflection" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const findings = try runOn(arena_state.allocator(), &.{}, &.{
+        .{
+            "src/a.zig",
+            \\pub const Commands = struct {
+            \\    pub fn never() void {}
+            \\};
+            \\fn f(c: Commands) void { _ = c; }
+        },
+        .{
+            "src/b.zig",
+            \\pub const Config = struct {
+            \\    pub fn never() void {}
+            \\};
+            \\pub const Opts = struct { Config: u8 };
+            \\pub fn main() void { _ = Opts{ .Config = 1 }; }
+        },
+    });
+    try std.testing.expectEqual(@as(usize, 2), countKind(findings, .unused_pub));
+    try std.testing.expectEqualStrings("src/a.zig:Commands.never", findings[0].locations[0].symbol);
+    try std.testing.expectEqualStrings("src/b.zig:Config.never", findings[1].locations[0].symbol);
+}
+
+test "unused_pub: a declaration in a usage file does not count as a use" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg: Config = .{};
+    var b = scan.Builder.init(arena, &cfg);
+    try b.addFile("src/a.zig", "pub fn checksum() void {}\npub fn neverUsed() void {}\n");
+    try b.countUsage("pub fn checksum() void {}\n");
+    try run(arena, &cfg, b.files.items, b.functions.items, b.containers.items, &b.names, &b.findings);
+    try std.testing.expectEqual(@as(usize, 2), countKind(b.findings.items, .unused_pub));
+}
+
+test "an unreadable scanned file is an error finding" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg: Config = .{};
+    var b = scan.Builder.init(arena, &cfg);
+    try b.addUnreadable("src/a.zig", error.AccessDenied);
+    try run(arena, &cfg, b.files.items, b.functions.items, b.containers.items, &b.names, &b.findings);
+    try std.testing.expectEqual(@as(usize, 1), countKind(b.findings.items, .parse_error));
+    const f = b.findings.items[0];
+    try std.testing.expectEqual(model.Severity.@"error", f.severity);
+    try std.testing.expect(std.mem.indexOf(u8, f.message, "AccessDenied") != null);
 }
 
 test "duplicate_shape: same field names are reported; tuples and chains are not" {

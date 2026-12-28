@@ -7,6 +7,21 @@ const std = @import("std");
 /// atlas.json format version.
 pub const schema_version = 1;
 
+/// Enum <-> backing integer conversions. Avoids `@intFromEnum`/`@enumFromInt`
+/// because Zig 0.17's formatter rewrites them to builtins 0.16 does not have.
+/// Enums in Zig have the layout of their backing integer, so these are lossless.
+pub fn enumToInt(e: anytype) @typeInfo(@TypeOf(e)).@"enum".tag_type {
+    const Backing = @typeInfo(@TypeOf(e)).@"enum".tag_type;
+    return @as(*const Backing, @ptrCast(&e)).*;
+}
+
+pub fn enumFromInt(comptime T: type, value: anytype) T {
+    const Backing = @typeInfo(T).@"enum".tag_type;
+    var out: T = undefined;
+    @as(*Backing, @ptrCast(&out)).* = @intCast(value);
+    return out;
+}
+
 pub const Atlas = struct {
     schema: u32 = schema_version,
     /// The layers the run checked, top to bottom.
@@ -147,7 +162,7 @@ pub const Severity = enum {
     @"error",
 
     pub fn rank(s: Severity) u8 {
-        return @intFromEnum(s);
+        return enumToInt(s);
     }
 };
 
@@ -323,4 +338,69 @@ pub fn sanitizeAtlas(arena: std.mem.Allocator, atlas: Atlas) !Atlas {
         .findings = findings,
         .stats = atlas.stats,
     };
+}
+
+test "sanitizeText replaces invalid UTF-8 and keeps valid text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    try std.testing.expectEqualStrings("caf? ok", try sanitizeText(a, "caf\xe9 ok"));
+    try std.testing.expectEqualStrings("café", try sanitizeText(a, "café"));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(try sanitizeText(a, "na\xefve \xff")));
+}
+
+test "sanitizeAtlas sanitises every source-derived string" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const bad = "na\xefve";
+    const imports = [_]Import{.{ .alias = bad, .target = bad, .resolved = bad, .line = 1, .allowed = bad }};
+    const files = [_]File{.{ .path = bad, .dir = bad, .layer = bad, .doc = bad, .parse_note = bad, .imports = @constCast(&imports), .allowed = bad }};
+    const calls = [_][]const u8{bad};
+    const functions = [_]Function{.{
+        .id = bad,
+        .name = bad,
+        .owner = bad,
+        .file = bad,
+        .line = 1,
+        .end_line = 1,
+        .lines = 1,
+        .params = 0,
+        .complexity = 1,
+        .depth = 0,
+        .is_pub = false,
+        .signature = bad,
+        .doc = bad,
+        .calls = @constCast(&calls),
+        .allowed = bad,
+    }};
+    const fields = [_]Field{.{ .name = bad, .type = bad }};
+    const containers = [_]Container{.{
+        .id = bad,
+        .name = bad,
+        .kind = bad,
+        .file = bad,
+        .line = 1,
+        .is_pub = false,
+        .doc = bad,
+        .fields = @constCast(&fields),
+        .allowed = bad,
+    }};
+    const locations = [_]Location{.{ .file = bad, .line = 1, .symbol = bad }};
+    const findings = [_]Finding{.{ .kind = .unused_pub, .severity = .info, .message = bad, .locations = @constCast(&locations) }};
+    const clean = try sanitizeAtlas(a, .{
+        .files = @constCast(&files),
+        .functions = @constCast(&functions),
+        .containers = @constCast(&containers),
+        .findings = @constCast(&findings),
+        .stats = .{},
+    });
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.files[0].path));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.files[0].imports[0].target));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.files[0].allowed.?));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.functions[0].calls[0]));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.functions[0].signature));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.containers[0].fields[0].name));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.findings[0].message));
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clean.findings[0].locations[0].file));
 }

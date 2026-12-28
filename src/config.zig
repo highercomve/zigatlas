@@ -39,6 +39,9 @@ pub const Config = struct {
     forbid: []const Rule = &.{},
     /// `@import("name")` targets that are project files.
     modules: []const Module = &.{},
+    /// `@import("name")` targets from dependencies outside the project, so
+    /// they are not reported as unresolved project imports.
+    external_modules: []const []const u8 = &.{},
     out_dir: []const u8 = "zig-out/atlas",
     min_clone_tokens: u32 = 60,
     min_fn_tokens: u32 = 40,
@@ -100,6 +103,13 @@ pub const Config = struct {
     pub fn hasModuleName(cfg: Config, name: []const u8) bool {
         for (cfg.modules) |m| {
             if (std.mem.eql(u8, m.name, name)) return true;
+        }
+        return false;
+    }
+
+    pub fn hasExternalModule(cfg: Config, name: []const u8) bool {
+        for (cfg.external_modules) |m| {
+            if (std.mem.eql(u8, m, name)) return true;
         }
         return false;
     }
@@ -169,6 +179,7 @@ pub fn sanitized(arena: Allocator, cfg: *const Config) !Config {
         };
     }
     out.modules = modules;
+    out.external_modules = try sanitizeStrings(arena, cfg.external_modules);
     return out;
 }
 
@@ -186,12 +197,14 @@ pub const usage = std.fmt.comptimePrint(
     \\  --name NAME              project name for the report
     \\  --root PATH              directory or file to scan (repeatable, default: src)
     \\  --usage-root PATH        only count uses of names here, e.g. tests (default: .)
-    \\  --exclude PATH           path prefix to skip (repeatable)
+    \\  --exclude PATH           path prefix to skip when scanning (repeatable;
+    \\                           uses in excluded files still count)
     \\  --layer NAME=P1,P2       layer owning these paths; give layers top to bottom
     \\  --thin NAME              mark a layer as a thin front end
     \\  --forbid FROM:TO[:WHY]   forbid imports from a layer/path to another
     \\  --module NAME=PATH       resolve @import("NAME") to a project file
     \\  --module-scope DIR       scope the preceding --module to DIR (or a root file)
+    \\  --external-module NAME   @import("NAME") comes from a dependency, not the project
     \\  --out DIR                output directory (default: {s})
     \\  --min-clone-tokens N     shortest duplicated fragment reported ({d})
     \\  --min-fn-tokens N        smallest function compared as a whole ({d})
@@ -215,6 +228,7 @@ const Lists = struct {
     layers: std.ArrayList(Layer) = .empty,
     forbid: std.ArrayList(Rule) = .empty,
     modules: std.ArrayList(Module) = .empty,
+    external_modules: std.ArrayList([]const u8) = .empty,
     thin: std.ArrayList([]const u8) = .empty,
 };
 
@@ -259,6 +273,7 @@ pub fn parse(arena: Allocator, args: []const []const u8, cwd: []const u8) ParseE
     cfg.layers = lists.layers.items;
     cfg.forbid = lists.forbid.items;
     cfg.modules = lists.modules.items;
+    cfg.external_modules = lists.external_modules.items;
     for (cfg.forbid) |rule| {
         try checkSelector(cfg, rule.from);
         try checkSelector(cfg, rule.to);
@@ -308,6 +323,8 @@ fn parseOption(arena: Allocator, cwd: []const u8, cfg: *Config, lists: *Lists, a
     } else if (std.mem.eql(u8, arg, "--module-scope")) {
         if (lists.modules.items.len == 0) return fail("--module-scope needs a preceding --module", value);
         lists.modules.items[lists.modules.items.len - 1].scope = try normalizePath(arena, cwd, value);
+    } else if (std.mem.eql(u8, arg, "--external-module")) {
+        try lists.external_modules.append(arena, value);
     } else if (std.mem.eql(u8, arg, "--out")) {
         cfg.out_dir = value;
     } else {
@@ -440,19 +457,22 @@ test "module paths with @ are not split; scopes and ties are explicit" {
     defer arena_state.deinit();
     const a = arena_state.allocator();
     const cfg = try parse(a, &.{
-        "--module",       "lib=v@2/root.zig",
-        "--module",       "backend=src/impl_a/root.zig",
-        "--module-scope", "src/server.zig",
-        "--module",       "backend=src/impl_b/root.zig",
-        "--module-scope", "src/tool.zig",
-        "--module",       "dup=src/a/root.zig",
-        "--module-scope", "src/same.zig",
-        "--module",       "dup=src/b/root.zig",
-        "--module-scope", "src/same.zig",
+        "--module",          "lib=v@2/root.zig",
+        "--module",          "backend=src/impl_a/root.zig",
+        "--module-scope",    "src/server.zig",
+        "--module",          "backend=src/impl_b/root.zig",
+        "--module-scope",    "src/tool.zig",
+        "--module",          "dup=src/a/root.zig",
+        "--module-scope",    "src/same.zig",
+        "--module",          "dup=src/b/root.zig",
+        "--module-scope",    "src/same.zig",
+        "--external-module", "oriel",
     }, "/p");
     try std.testing.expectEqualStrings("v@2/root.zig", cfg.moduleFor("lib", "src/x.zig").?);
     try std.testing.expectEqualStrings("src/impl_a/root.zig", cfg.moduleFor("backend", "src/server.zig").?);
     try std.testing.expectEqualStrings("src/impl_b/root.zig", cfg.moduleFor("backend", "src/tool.zig").?);
     // Same name and scope pointing at two files is ambiguous, not first-wins.
     try std.testing.expect(cfg.moduleFor("dup", "src/same.zig") == null);
+    try std.testing.expect(cfg.hasExternalModule("oriel"));
+    try std.testing.expect(!cfg.hasExternalModule("missing"));
 }

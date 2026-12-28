@@ -61,11 +61,11 @@ fn findingSummary(w: *Writer, findings: []const model.Finding) !void {
     const info = @typeInfo(model.FindingKind).@"enum";
     if (comptime @hasField(@TypeOf(info), "fields")) {
         inline for (info.fields) |field| {
-            try findingRow(w, findings, @enumFromInt(field.value), field.name);
+            try findingRow(w, findings, model.enumFromInt(model.FindingKind, field.value), field.name);
         }
     } else {
         inline for (info.field_names, info.field_values) |name, value| {
-            try findingRow(w, findings, @enumFromInt(value), name);
+            try findingRow(w, findings, model.enumFromInt(model.FindingKind, value), name);
         }
     }
     try w.writeAll("\n");
@@ -315,40 +315,72 @@ pub fn mermaid(arena: Allocator, cfg: *const Config, atlas: model.Atlas) ![]cons
     const w = &out.writer;
     try w.writeAll("flowchart TD\n");
 
-    // A directory sits in its layer's group when all its files share that
-    // layer; one holding files of several layers is drawn outside the groups
-    // and labelled with them.
-    var dir_layer: std.array_hash_map.String([]const u8) = .empty;
-    var dir_label: std.array_hash_map.String([]const u8) = .empty;
+    // Distinct layers each directory holds, in the order its files appear
+    // (files are sorted by path). A directory sitting in one layer goes in
+    // that layer's group; a mixed directory is drawn outside and labelled with
+    // all of them.
+    var dir_layers: std.array_hash_map.String(std.ArrayList([]const u8)) = .empty;
     for (atlas.files) |f| {
         const layer = f.layer orelse "";
-        const gop = try dir_layer.getOrPut(arena, f.dir);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = layer;
-            try dir_label.put(arena, f.dir, layer);
-        } else if (gop.value_ptr.len > 0 and !std.mem.eql(u8, gop.value_ptr.*, layer)) {
-            const label = dir_label.getPtr(f.dir).?;
-            if (std.mem.indexOf(u8, label.*, layer) == null) label.* = try std.fmt.allocPrint(arena, "{s}, {s}", .{ label.*, if (layer.len > 0) layer else "none" });
-            gop.value_ptr.* = "";
+        const gop = try dir_layers.getOrPut(arena, f.dir);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        var seen = false;
+        for (gop.value_ptr.items) |l| {
+            if (std.mem.eql(u8, l, layer)) {
+                seen = true;
+                break;
+            }
         }
+        if (!seen) try gop.value_ptr.append(arena, layer);
     }
-    const layer_names = try arena.alloc([]const u8, cfg.layers.len + 1);
-    for (cfg.layers, 0..) |l, i| layer_names[i] = l.name;
-    layer_names[cfg.layers.len] = "";
-    for (layer_names) |layer| {
-        if (layer.len > 0) try w.print("  subgraph layer_{s}[\"{s}\"]\n", .{ try nodeId(arena, layer), layer });
-        for (dir_layer.keys(), dir_layer.values(), dir_label.values()) |d, l, label| {
-            if (!std.mem.eql(u8, l, layer)) continue;
-            if (layer.len == 0 and label.len > 0) {
-                try w.print("    {s}[\"{s} ({s})\"]\n", .{ try nodeId(arena, d), d, label });
-            } else try w.print("    {s}[\"{s}\"]\n", .{ try nodeId(arena, d), d });
+
+    var layer_names: std.ArrayList([]const u8) = .empty;
+    for (cfg.layers) |l| try appendDistinct(arena, &layer_names, l.name);
+    for (dir_layers.values()) |layers| {
+        for (layers.items) |l| if (l.len > 0) try appendDistinct(arena, &layer_names, l);
+    }
+
+    for (layer_names.items) |layer| {
+        var has_node = false;
+        for (dir_layers.values()) |layers| {
+            if (layers.items.len == 1 and std.mem.eql(u8, layers.items[0], layer)) {
+                has_node = true;
+                break;
+            }
         }
-        if (layer.len > 0) try w.writeAll("  end\n");
+        if (!has_node) continue;
+        try w.print("  subgraph layer_{s}[\"{s}\"]\n", .{ try nodeId(arena, layer), layer });
+        for (dir_layers.keys(), dir_layers.values()) |d, layers| {
+            if (layers.items.len != 1 or !std.mem.eql(u8, layers.items[0], layer)) continue;
+            try w.print("    {s}[\"{s}\"]\n", .{ try nodeId(arena, d), d });
+        }
+        try w.writeAll("  end\n");
+    }
+    for (dir_layers.keys(), dir_layers.values()) |d, layers| {
+        if (layers.items.len == 1) {
+            const layer = layers.items[0];
+            if (layer.len > 0) continue; // already drawn inside its group
+            try w.print("    {s}[\"{s}\"]\n", .{ try nodeId(arena, d), d });
+            continue;
+        }
+        var label: std.ArrayList(u8) = .empty;
+        for (layers.items, 0..) |l, i| {
+            if (i > 0) try label.appendSlice(arena, ", ");
+            try label.appendSlice(arena, if (l.len > 0) l else "none");
+        }
+        try w.print("    {s}[\"{s} ({s})\"]\n", .{ try nodeId(arena, d), d, label.items });
     }
     for (try dirEdges(arena, atlas)) |e| {
         try w.print("  {s} -->|{d}| {s}\n", .{ try nodeId(arena, e.from), e.count, try nodeId(arena, e.to) });
     }
     return out.written();
+}
+
+fn appendDistinct(arena: Allocator, list: *std.ArrayList([]const u8), value: []const u8) !void {
+    for (list.items) |existing| {
+        if (std.mem.eql(u8, existing, value)) return;
+    }
+    try list.append(arena, value);
 }
 
 /// File import graph, files clustered by directory.
@@ -405,12 +437,26 @@ test "a directory with files of several layers is drawn outside the layer groups
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const cfg: Config = .{ .layers = &.{ .{ .name = "top", .paths = &.{"src/main.zig"} }, .{ .name = "base", .paths = &.{"src/util.zig"} } } };
     var files = [_]model.File{
         .{ .path = "src/main.zig", .dir = "src", .layer = "top" },
+        .{ .path = "src/mid.zig", .dir = "src", .layer = "mid" },
         .{ .path = "src/util.zig", .dir = "src", .layer = "base" },
+        .{ .path = "src/net/a.zig", .dir = "src/net", .layer = "network" },
     };
+    const cfg2: Config = .{ .layers = &.{
+        .{ .name = "top", .paths = &.{"src/main.zig"} },
+        .{ .name = "mid", .paths = &.{"src/mid.zig"} },
+        .{ .name = "base", .paths = &.{"src/util.zig"} },
+        .{ .name = "net", .paths = &.{"src/none"} },
+        .{ .name = "network", .paths = &.{"src/net"} },
+    } };
     const atlas: model.Atlas = .{ .files = &files, .functions = &.{}, .containers = &.{}, .findings = &.{}, .stats = .{} };
-    const text = try mermaid(arena, &cfg, atlas);
-    try std.testing.expect(std.mem.indexOf(u8, text, "n_src[\"src (top, base)\"]") != null);
+    const text = try mermaid(arena, &cfg2, atlas);
+    try std.testing.expect(std.mem.indexOf(u8, text, "n_src[\"src (top, mid, base)\"]") != null);
+    // Empty groups (no directory lives solely in `top`, `mid` or `base`) are not drawn.
+    try std.testing.expect(std.mem.indexOf(u8, text, "subgraph layer_n_top") == null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "subgraph layer_n_mid") == null);
+    // Exact layer names: `network` is its own group and is not confused with `net`.
+    try std.testing.expect(std.mem.indexOf(u8, text, "subgraph layer_n_network[\"network\"]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "subgraph layer_n_net[") == null);
 }

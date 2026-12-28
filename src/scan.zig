@@ -299,7 +299,7 @@ const FileScan = struct {
         for (node_tags, 0..) |tag, idx| {
             switch (tag) {
                 .if_simple, .@"if", .@"switch", .switch_comma => {
-                    const node: Node.Index = @enumFromInt(@as(u32, @intCast(idx)));
+                    const node: Node.Index = model.enumFromInt(Node.Index, idx);
                     try s.code_regions.append(s.tmp, .{ tree.firstToken(node), tree.lastToken(node) });
                 },
                 else => {},
@@ -786,7 +786,7 @@ const FileScan = struct {
                 .line = line,
                 .allowed = allowed,
             });
-            if (!resolved.is_project and allowed == null and !isStdImport(target)) {
+            if (!resolved.is_project and allowed == null and !isStdImport(target) and !s.b.cfg.hasExternalModule(target)) {
                 const locs = try s.b.arena.alloc(model.Location, 1);
                 locs[0] = .{ .file = s.path, .line = line, .symbol = target };
                 try s.b.findings.append(s.b.arena, .{
@@ -1041,7 +1041,7 @@ const FileScan = struct {
                 .number_literal => 0x2d,
                 .string_literal, .multiline_string_literal_line => 0x3d,
                 .char_literal => 0x4d,
-                else => @as(u64, @intFromEnum(tags[i])) + 0x100,
+                else => @as(u64, model.enumToInt(tags[i])) + 0x100,
             };
             hashes.appendAssumeCapacity(h);
             lines.appendAssumeCapacity(s.lineOf(i));
@@ -1380,30 +1380,9 @@ fn countNamesInTags(b: *Builder, ctx: anytype) !void {
         }
 
         if (tag == .identifier) {
-            const declared = prev == .keyword_const or prev == .keyword_var or
-                prev == .keyword_fn or prev == .keyword_test or next == .colon;
-            const designator = prev == .period and next == .equal;
-            const in_type = type_len > 0;
             const in_return = if (return_depth) |rd| depth >= rd else false;
-            const name = ctx.name(i);
-            if (!declared and !designator and !in_type and !in_return and !ctx.isNonValue(i) and
-                !std.zig.primitives.isPrimitive(name))
-            {
-                const gop = try b.names.counts.getOrPut(b.arena, name);
-                if (!gop.found_existing) {
-                    gop.key_ptr.* = try b.arena.dupe(u8, name);
-                    gop.value_ptr.* = 1;
-                } else {
-                    gop.value_ptr.* += 1;
-                }
-                const accessed = prev == .period or next == .period or next == .l_paren;
-                if (!accessed) {
-                    const bgop = try b.names.bare.getOrPut(b.arena, name);
-                    if (!bgop.found_existing) {
-                        bgop.key_ptr.* = try b.arena.dupe(u8, name);
-                        bgop.value_ptr.* = {};
-                    }
-                }
+            if (countsAsValue(ctx, i, prev, next, type_len > 0, in_return)) {
+                try noteValueName(b, ctx.name(i), prev, next);
             }
         }
 
@@ -1421,6 +1400,32 @@ fn countNamesInTags(b: *Builder, ctx: anytype) !void {
             .l_brace, .l_paren, .l_bracket => depth += 1,
             .r_brace, .r_paren, .r_bracket => depth -|= 1,
             else => {},
+        }
+    }
+}
+
+fn countsAsValue(ctx: anytype, i: usize, prev: std.zig.Token.Tag, next: std.zig.Token.Tag, in_type: bool, in_return: bool) bool {
+    const declared = prev == .keyword_const or prev == .keyword_var or
+        prev == .keyword_fn or prev == .keyword_test or next == .colon;
+    const designator = prev == .period and next == .equal;
+    return !declared and !designator and !in_type and !in_return and !ctx.isNonValue(i) and
+        !std.zig.primitives.isPrimitive(ctx.name(i));
+}
+
+fn noteValueName(b: *Builder, name: []const u8, prev: std.zig.Token.Tag, next: std.zig.Token.Tag) !void {
+    const gop = try b.names.counts.getOrPut(b.arena, name);
+    if (!gop.found_existing) {
+        gop.key_ptr.* = try b.arena.dupe(u8, name);
+        gop.value_ptr.* = 1;
+    } else {
+        gop.value_ptr.* += 1;
+    }
+    const accessed = prev == .period or next == .period or next == .l_paren;
+    if (!accessed) {
+        const bgop = try b.names.bare.getOrPut(b.arena, name);
+        if (!bgop.found_existing) {
+            bgop.key_ptr.* = try b.arena.dupe(u8, name);
+            bgop.value_ptr.* = {};
         }
     }
 }
@@ -1762,4 +1767,177 @@ test "parse errors point at their line; unknown layer annotations are reported" 
     try std.testing.expectEqual(@as(u32, 4), file.parse_error_line);
     try std.testing.expectEqualStrings("base", file.layer.?);
     try std.testing.expectEqual(model.FindingKind.unknown_layer, b.findings.items[0].kind);
+}
+
+test "enums and unions keep their tag names; only structs are tuples" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{};
+    var b = Builder.init(arena_state.allocator(), &cfg);
+    try b.addFile("e.zig",
+        \\pub const E = enum { alpha, beta, gamma };
+        \\pub const U = union { a: u8, b: u32 };
+        \\pub const T = struct { u32, u8 };
+    );
+    const e = b.containers.items[0];
+    try std.testing.expect(!e.tuple);
+    try std.testing.expectEqualStrings("enum", e.kind);
+    try std.testing.expectEqual(@as(usize, 3), e.fields.len);
+    try std.testing.expectEqualStrings("alpha", e.fields[0].name);
+    try std.testing.expectEqualStrings("gamma", e.fields[2].name);
+    try std.testing.expectEqualStrings("", e.fields[0].type);
+    const u = b.containers.items[1];
+    try std.testing.expect(!u.tuple);
+    try std.testing.expectEqualStrings("union", u.kind);
+    try std.testing.expectEqualStrings("a", u.fields[0].name);
+    try std.testing.expectEqualStrings("u8", u.fields[0].type);
+    try std.testing.expectEqualStrings("b", u.fields[1].name);
+    const t = b.containers.items[2];
+    try std.testing.expect(t.tuple);
+    try std.testing.expectEqualStrings("0", t.fields[0].name);
+    try std.testing.expectEqualStrings("1", t.fields[1].name);
+}
+
+test "65 nested containers keep their function; a long else-if chain parses" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cfg: Config = .{};
+    var b = Builder.init(arena, &cfg);
+
+    var nested: std.ArrayList(u8) = .empty;
+    for (0..65) |i| try nested.print(arena, "const S{d} = struct {{\n", .{i});
+    try nested.appendSlice(arena, "pub fn deep() void {}\n");
+    for (0..65) |_| try nested.appendSlice(arena, "};\n");
+    try b.addFile("deep.zig", try arena.dupeSentinel(u8, nested.items, 0));
+    try std.testing.expectEqual(@as(u32, 0), b.files.items[0].parse_errors);
+    try std.testing.expectEqual(@as(usize, 1), b.functions.items.len);
+    try std.testing.expect(std.mem.endsWith(u8, b.functions.items[0].id, ".deep"));
+
+    var arms: std.ArrayList(u8) = .empty;
+    try arms.appendSlice(arena, "fn f(v: u32) u32 { return if (v == 0) 0");
+    for (1..5000) |i| try arms.print(arena, " else if (v == {d}) {d}", .{ i, i });
+    try arms.appendSlice(arena, " else 5000; }\n");
+    try b.addFile("arms.zig", try arena.dupeSentinel(u8, arms.items, 0));
+    try std.testing.expectEqual(@as(u32, 0), b.files.items[1].parse_errors);
+    try std.testing.expectEqual(@as(usize, 2), b.functions.items.len);
+}
+
+test "aliases resolve through a chain longer than eight declarations" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{};
+    var b = Builder.init(arena_state.allocator(), &cfg);
+    try b.addFile("src/a.zig",
+        \\const a0 = a1;
+        \\const a1 = a2;
+        \\const a2 = a3;
+        \\const a3 = a4;
+        \\const a4 = a5;
+        \\const a5 = a6;
+        \\const a6 = a7;
+        \\const a7 = a8;
+        \\const a8 = @import("b.zig");
+        \\fn f() void { a0.g(); }
+    );
+    try b.addFile("src/b.zig", "pub fn g() void {}\n");
+    try b.resolveCalls();
+    const f = b.functions.items[0];
+    try std.testing.expectEqualStrings("src/a.zig:f", f.id);
+    try std.testing.expectEqual(@as(usize, 1), f.calls.len);
+    try std.testing.expectEqualStrings("src/b.zig:g", f.calls[0]);
+}
+
+test "unresolved non-std imports are errors unless declared external" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{ .external_modules = &.{"oriel"} };
+    var b = Builder.init(arena_state.allocator(), &cfg);
+    try b.addFile("src/a.zig",
+        \\const std = @import("std");
+        \\const o = @import("oriel");
+        \\const m = @import("missing");
+    );
+    try std.testing.expectEqual(@as(usize, 1), b.findings.items.len);
+    const f = b.findings.items[0];
+    try std.testing.expectEqual(model.FindingKind.unresolved_import, f.kind);
+    try std.testing.expectEqual(model.Severity.@"error", f.severity);
+    try std.testing.expectEqualStrings("missing", f.locations[0].symbol);
+    try std.testing.expectEqual(@as(usize, 3), b.files.items[0].imports.len);
+    try std.testing.expect(b.files.items[0].imports[0].resolved == null);
+    try std.testing.expect(b.files.items[0].imports[1].resolved == null);
+}
+
+test "usage counting ignores declarations, type positions and field designators" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{};
+    var b = Builder.init(arena_state.allocator(), &cfg);
+    try b.addFile("src/a.zig", "pub fn checksum() void {}\n");
+    try b.countUsage(
+        \\pub fn checksum() void {}
+        \\fn f(x: checksum) void { _ = x; }
+        \\const o = .{ .checksum = 1 };
+    );
+    try std.testing.expectEqual(@as(u32, 0), b.names.counts.get("checksum") orelse 0);
+    try b.countUsage("test { a.checksum(); }");
+    try std.testing.expectEqual(@as(u32, 1), b.names.counts.get("checksum") orelse 0);
+}
+
+test "generic type methods get calls and inherited aliases; the type function does not" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{};
+    var b = Builder.init(arena_state.allocator(), &cfg);
+    try b.addFile("src/net.zig", "pub fn send() void {}\n");
+    try b.addFile("src/q.zig",
+        \\const net = @import("net.zig");
+        \\pub fn Queue(comptime T: type) type {
+        \\    return struct {
+        \\        items: []T,
+        \\        pub fn push(self: *@This(), x: T) void { _ = self; _ = x; net.send(); }
+        \\    };
+        \\}
+        \\pub fn Stack(comptime T: type) type {
+        \\    const n = @import("net.zig");
+        \\    return struct {
+        \\        items: []T,
+        \\        pub fn pop(self: *@This()) void { _ = self; n.send(); }
+        \\    };
+        \\}
+    );
+    var q_push: ?model.Function = null;
+    var queue: ?model.Function = null;
+    var stack_pop: ?model.Function = null;
+    var stack: ?model.Function = null;
+    for (b.functions.items) |f| {
+        if (std.mem.eql(u8, f.id, "src/q.zig:Queue.push")) q_push = f;
+        if (std.mem.eql(u8, f.id, "src/q.zig:Queue")) queue = f;
+        if (std.mem.eql(u8, f.id, "src/q.zig:Stack.pop")) stack_pop = f;
+        if (std.mem.eql(u8, f.id, "src/q.zig:Stack")) stack = f;
+    }
+    try std.testing.expectEqual(@as(usize, 1), q_push.?.calls.len);
+    try std.testing.expectEqualStrings("src/net.zig:send", q_push.?.calls[0]);
+    try std.testing.expectEqual(@as(usize, 0), queue.?.calls.len);
+    try std.testing.expectEqual(@as(usize, 1), stack_pop.?.calls.len);
+    try std.testing.expectEqualStrings("src/net.zig:send", stack_pop.?.calls[0]);
+    try std.testing.expectEqual(@as(usize, 0), stack.?.calls.len);
+}
+
+test "a nested container's //! annotation does not set the file's layer" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const cfg: Config = .{ .layers = &.{
+        .{ .name = "top", .paths = &.{"src/a"} },
+        .{ .name = "low", .paths = &.{"src/b"} },
+    } };
+    var b = Builder.init(arena_state.allocator(), &cfg);
+    try b.addFile("src/a/top.zig", "");
+    try b.addFile("src/b/low.zig",
+        \\const top = @import("../a/top.zig");
+        \\pub const Inner = struct {
+        \\    //! @atlas layer: top
+        \\};
+    );
+    try std.testing.expectEqualStrings("low", b.files.items[1].layer.?);
 }
