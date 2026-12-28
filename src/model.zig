@@ -181,6 +181,12 @@ pub const FindingKind = enum {
     large_file,
     /// A public function whose name appears nowhere else in the project.
     unused_pub,
+    /// An allocation that an error can leak before it is freed or handed over.
+    missing_errdefer,
+    /// A returned value that a `defer` in the same function frees.
+    returns_freed,
+    /// A returned pointer or slice into a local variable.
+    returns_stack_memory,
     parse_error,
     /// An `@atlas layer` annotation naming a layer the configuration doesn't have.
     unknown_layer,

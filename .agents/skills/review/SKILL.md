@@ -91,7 +91,7 @@ The pipeline is layered, top to bottom (checked by the self-atlas):
 | CLI | `src/main.zig` | arguments, walking the roots, running the stages, writing files, exit code | hold analysis logic |
 | Render | `src/render.zig` | turning the atlas into files | change the atlas or decide findings |
 | Analysis | `src/checks.zig`, `src/clones.zig` | findings: layers, cycles, hotspots, duplication | parse source, or format output |
-| Scan | `src/scan.zig` | one file's syntax → atlas entries, token streams, call resolution | judge anything |
+| Scan | `src/scan.zig`, `src/memory.zig`, `src/walk.zig` | one file's syntax → atlas entries, token streams, call resolution, memory leads | set severities or write messages |
 | Base | `src/model.zig`, `src/config.zig` | the atlas types (also the JSON schema) and the configuration | import anything above |
 
 Check:
@@ -101,7 +101,8 @@ Check:
   reports wrongly (false positives) and what it misses (false negatives). Name
   a concrete Zig snippet for each. Kinds known to be heuristic: `unused_pub`
   (name counts), `parallel_implementation` (name plus body similarity),
-  `thick_frontend` (complexity plus calls into other layers), cross-file calls
+  `thick_frontend` (complexity plus calls into other layers), the memory
+  findings (names of allocators, arenas and std functions), cross-file calls
   (only through import aliases and re-exports). A new heuristic needs a test
   with a case it must report and a case it must not.
 - **Messages are actionable**: each finding says what is wrong and what to do,
