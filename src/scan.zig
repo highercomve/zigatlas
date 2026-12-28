@@ -7,6 +7,7 @@ const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const TokenIndex = Ast.TokenIndex;
 const model = @import("model.zig");
+const memory = @import("memory.zig");
 const Config = @import("config.zig").Config;
 
 /// Files nested deeper than this are reported, not parsed: std's parser
@@ -43,6 +44,19 @@ pub const Names = struct {
     bare: std.StringHashMapUnmanaged(void) = .empty,
 };
 
+/// A likely memory mistake (see memory.zig), placed in its file.
+pub const MemoryLead = struct {
+    kind: memory.Kind,
+    file: []const u8,
+    /// Id of the function it is in.
+    symbol: []const u8,
+    name: []const u8,
+    line: u32,
+    other_line: u32,
+    allocator: []const u8,
+    release: []const u8,
+};
+
 /// Collects every scanned file into shared lists.
 pub const Builder = struct {
     arena: Allocator,
@@ -52,6 +66,7 @@ pub const Builder = struct {
     containers: std.ArrayList(model.Container) = .empty,
     findings: std.ArrayList(model.Finding) = .empty,
     bodies: std.ArrayList(Body) = .empty,
+    memory_leads: std.ArrayList(MemoryLead) = .empty,
     names: Names = .{},
     /// File-scope import aliases of each file, to follow re-exports.
     exports: std.StringHashMapUnmanaged(std.StringHashMapUnmanaged(Alias)) = .empty,
@@ -521,6 +536,27 @@ const FileScan = struct {
             .allowed = p.allowed,
         });
         try s.addBody(index, body_first, body_last, p.exclude);
+        if (p.allowed == null and tree.errors.len == 0) try s.addMemoryLeads(proto, body, s.b.functions.items[index].id);
+    }
+
+    fn addMemoryLeads(s: *FileScan, proto: Ast.full.FnProto, body: Node.Index, symbol: []const u8) !void {
+        const arena = s.b.arena;
+        var leads: std.ArrayList(memory.Lead) = .empty;
+        try memory.scanFunction(s.tmp, s.tree, proto, body, s.b.cfg.arenas, &leads);
+        for (leads.items) |lead| {
+            const line = s.lineOf(lead.at);
+            if (s.allowAt(line) != null) continue;
+            try s.b.memory_leads.append(arena, .{
+                .kind = lead.kind,
+                .file = s.path,
+                .symbol = symbol,
+                .name = try cleanText(arena, lead.name, field_type_max),
+                .line = line,
+                .other_line = s.lineOf(lead.other),
+                .allocator = try cleanText(arena, lead.allocator, field_type_max),
+                .release = lead.release,
+            });
+        }
     }
 
     const Metrics = struct { complexity: u32, depth: u32 };

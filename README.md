@@ -32,8 +32,16 @@ in comments set layers and mute findings you have accepted.
 | `thick_frontend` | A function in a `thin` layer that branches a lot (complexity above 10) and calls into a lower layer other than the lowest one (the lowest holds helpers). Calls through import aliases, local imports and typed parameters (`svc: *core.Service`) count. Pure parsing is not reported |
 | `long_function`, `complex_function`, `many_params`, `large_file` | Hotspots over the thresholds. Generic types (`fn List(T) type { return struct {...} }`) are measured as types: their methods one by one |
 | `unused_pub` | A public function whose name appears nowhere else in the project. Every `.zig` file under the build root counts (tests, tools), not only the roots. `export`/`extern` functions, module roots and std hook names (`format`, `jsonStringify`, `hash`, `eql`, …) are skipped |
+| `missing_errdefer` | `const x = try gpa.alloc(...)` (also `create`, `dupe`, `allocPrint`, ...), and a later `try` or `return error.X` can leave before `x` is freed, returned, stored or handed to another function |
+| `returns_freed` | `return x` where a `defer` in the same function frees `x` (`free`, `destroy`, `deinit`) |
+| `returns_stack_memory` | A returned pointer or slice into a local `var`, directly, through a `const` slice or through `bufPrint` |
 | `parse_error` | A file that doesn't parse, at the first error's line |
 | `unknown_layer` | An `@atlas layer` annotation naming a layer the configuration doesn't have |
+
+The three memory findings are warnings, so `--check` alone doesn't fail on
+them; `--check warn` does. Memory from an arena is never reported: an allocator
+counts as one when its name contains `arena`, when it was made from one in the
+same function, or when `Options.arenas` (`--arena NAME`) lists its name.
 
 ## Use it in a project
 
@@ -112,7 +120,8 @@ pub const Commands = struct { ... };            // mutes the type and everything
 
 `@atlas allow` goes on the line of the declaration or import, or in the comment
 block directly above it. In the `//!` header it mutes the file's `large_file`
-finding. Parse errors can't be muted.
+finding. A memory finding is also muted by an `@atlas allow` on or above the
+line it points at. Parse errors can't be muted.
 
 ## Run it directly
 
@@ -132,6 +141,14 @@ functions called by reflection need an `@atlas allow`, and a function with a
 common name (`get`, `init`) is never reported. Files nested more than 200
 levels deep are reported, not parsed. Requires Zig 0.16 (it parses with 0.16's
 parser, so removed syntax such as `usingnamespace` shows as a parse error).
+
+The memory findings look at one function at a time and stay quiet when they
+can't tell. They don't know an allocator parameter is an arena unless its name
+says so, don't follow a value once it has a second name or was passed to a
+function they don't know, and don't cover allocations assigned straight to a
+field or inside a struct literal, or the bodies of `test` blocks. No memory
+finding is not proof of no memory bug: keep testing with
+`std.testing.allocator` and `std.testing.checkAllAllocationFailures`.
 
 ## Develop
 

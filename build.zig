@@ -29,7 +29,7 @@ pub fn build(b: *std.Build) void {
             .{ .name = "cli", .paths = &.{"src/main.zig"}, .thin = true },
             .{ .name = "render", .paths = &.{"src/render.zig"} },
             .{ .name = "analysis", .paths = &.{ "src/checks.zig", "src/clones.zig" } },
-            .{ .name = "scan", .paths = &.{"src/scan.zig"} },
+            .{ .name = "scan", .paths = &.{ "src/scan.zig", "src/memory.zig", "src/walk.zig" } },
             .{ .name = "base", .paths = &.{ "src/config.zig", "src/model.zig" } },
         },
     });
@@ -46,6 +46,22 @@ fn addFixtureTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.
     dot_root.expectExitCode(1);
     dot_root.addCheck(.{ .expect_stderr_match = "src/fs/share.zig:1: error: forbidden_import" });
     test_step.dependOn(&dot_root.step);
+
+    // Each memory finding reaches the `--check warn` log; `@atlas allow` mutes one.
+    for ([_][]const u8{
+        "src/leaky.zig:6: warn: missing_errdefer",
+        "src/leaky.zig:14: warn: returns_freed",
+        "src/leaky.zig:19: warn: returns_stack_memory",
+        "zigatlas: 3 findings at warn or above",
+    }) |line| {
+        const leaky = b.addRunArtifact(exe);
+        leaky.setCwd(b.path("testdata/memory"));
+        leaky.addArgs(&.{ "--check", "warn", "--out" });
+        _ = leaky.addOutputDirectoryArg("atlas");
+        leaky.expectExitCode(1);
+        leaky.addCheck(.{ .expect_stderr_match = line });
+        test_step.dependOn(&leaky.step);
+    }
 
     // A root that doesn't exist is an error, not an empty, passing atlas.
     const missing = b.addRunArtifact(exe);
@@ -84,6 +100,9 @@ pub const Options = struct {
     forbid: []const Rule = &.{},
     /// Extra `@import` names, on top of the ones found in the build graph.
     modules: []const Module = &.{},
+    /// Names of allocators that are arenas though their name doesn't say so
+    /// (`tmp`, `scratch`): memory from them needs no `errdefer`.
+    arenas: []const []const u8 = &.{},
     /// Output directory under the install prefix (zig-out by default).
     output: []const u8 = "atlas",
     min_clone_tokens: u32 = defaults.min_clone_tokens,
@@ -123,6 +142,7 @@ fn addAtlasRun(b: *std.Build, exe: *std.Build.Step.Compile, options: Options) *s
     for (options.forbid) |r| run.addArgs(&.{ "--forbid", b.fmt("{s}:{s}:{s}", .{ r.from, r.to, r.reason }) });
     for (options.modules) |m| run.addArgs(&.{ "--module", moduleArg(b, m.name, m.path, m.scope) });
     addModuleArgs(b, run);
+    for (options.arenas) |name| run.addArgs(&.{ "--arena", name });
 
     run.addArgs(&.{ "--out", b.getInstallPath(.prefix, options.output) });
     const numbers = [_]struct { []const u8, u32 }{
