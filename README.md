@@ -42,7 +42,7 @@ The three memory findings are warnings, so `--check` alone doesn't fail on
 them; `--check warn` does. Memory from an arena is never reported: an allocator
 counts as one when its name or type contains `arena` (or is a
 `FixedBufferAllocator`), when it was made from one in the same function, when it
-is `b.allocator` (a `std.Build`), or when `Options.arenas` (`--arena NAME`) lists its name.
+is `b.allocator` or `owner.allocator` (a `std.Build`), or when `Options.arenas` (`--arena NAME`) lists its name.
 
 ## Use it in a project
 
@@ -92,6 +92,11 @@ zig build atlas               # write zig-out/atlas
 zig build atlas -- --check    # also fail when error findings exist (CI gate)
 zig build atlas -- --check warn
 ```
+
+A package can offer the step to its own users, whose build doesn't know
+zigatlas: resolve it there and call `zigatlas.addAtlasStepFrom(b, dependency,
+options)`. Ask for the dependency with `.optimize = .ReleaseSafe`; the default is
+a slow Debug build.
 
 `@import` names are taken from the build graph: public modules
 (`b.addModule`) everywhere, and each module's imports (`addImport`, on
@@ -147,7 +152,8 @@ The memory findings look at one function at a time and stay quiet when they
 can't tell. They don't know a plain `Allocator` parameter is an arena unless its
 name says so, don't follow a value once it has a second name or was passed to a
 function they don't know, and don't cover allocations assigned straight to a
-field or inside a struct literal, or the bodies of `test` blocks. No memory
+field or inside a struct literal, or the bodies of `test` blocks. An
+`errdefer if (owned) ...` counts as cleanup, whatever its condition. No memory
 finding is not proof of no memory bug: keep testing with
 `std.testing.allocator` and `std.testing.checkAllAllocationFailures`.
 

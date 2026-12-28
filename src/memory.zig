@@ -41,9 +41,14 @@ pub const Options = struct {
     is_main: bool = false,
 };
 
-/// Allocator methods whose result the caller must release.
-const alloc_methods = [_][]const u8{ "alloc", "allocSentinel", "alignedAlloc", "allocWithOptions", "dupe", "dupeZ", "dupeSentinel" };
-/// Functions that allocate their result from the allocator in one of the first two arguments.
+/// Allocator methods whose result the caller must release, with how many
+/// arguments they take: a register allocator's `alloc(.gpr)` is none of them.
+const alloc_methods = [_]struct { []const u8, usize }{
+    .{ "create", 1 },        .{ "alloc", 2 },        .{ "dupe", 2 },             .{ "dupeZ", 2 },
+    .{ "allocSentinel", 3 }, .{ "alignedAlloc", 3 }, .{ "allocWithOptions", 4 }, .{ "dupeSentinel", 3 },
+};
+/// Functions that allocate their result from the allocator in the first argument
+/// (`replaceOwned`: the second).
 const alloc_helpers = [_][]const u8{ "allocPrint", "allocPrintZ", "allocPrintSentinel", "concat", "concatWithSentinel", "join", "joinZ", "replaceOwned", "toOwnedSlice", "toOwnedSliceSentinel" };
 /// Methods that end the life of the value they are called on.
 const release_methods = [_][]const u8{ "deinit", "destroy", "free", "release", "close", "unref" };
@@ -51,13 +56,15 @@ const release_methods = [_][]const u8{ "deinit", "destroy", "free", "release", "
 const store_methods = [_][]const u8{ "append", "insert", "prepend", "put", "putNoClobber" };
 /// std functions that only look at (or fill) the memory they are given.
 const borrow_methods = [_][]const u8{
-    "err",            "warn",              "info",          "debug",
-    "read",           "readAll",           "readNoEof",     "readSliceAll",
-    "readSliceShort", "readPositionalAll", "write",         "writeAll",
-    "print",          "bufPrint",          "eql",           "startsWith",
-    "endsWith",       "indexOf",           "indexOfScalar", "copyForwards",
-    "copyBackwards",  "appendSlice",
+    "dupe",          "dupeZ",       "dupeSentinel", "allocPrint",     "allocPrintSentinel",
+    "err",           "warn",        "info",         "debug",          "read",
+    "readAll",       "readNoEof",   "readSliceAll", "readSliceShort", "readPositionalAll",
+    "write",         "writeAll",    "print",        "bufPrint",       "eql",
+    "startsWith",    "endsWith",    "indexOf",      "indexOfScalar",  "copyForwards",
+    "copyBackwards", "appendSlice",
 };
+/// std's lists, whose `deinit` frees `.items`.
+const list_types = [_][]const u8{ "ArrayList", "ArrayListUnmanaged", "ArrayListAligned", "ArrayListAlignedUnmanaged" };
 /// std.testing's checks, as called without `testing.` in front.
 const assertions = [_][]const u8{ "expect", "expectEqual", "expectEqualSlices", "expectEqualStrings", "expectError" };
 /// Formatting functions that return a slice of the buffer they are given.
@@ -235,7 +242,12 @@ const Function = struct {
             if (tree.tokenTag(t) != .identifier) continue;
             const name = tree.tokenSlice(t);
             if (f.isArenaName(name)) return true;
-            if (tree.tokenTag(t - 1) == .period) continue;
+            if (tree.tokenTag(t - 1) == .period) {
+                // By convention `b`, or a step's `owner`, is a std.Build, whose
+                // allocator is an arena.
+                if (std.mem.eql(u8, name, "allocator") and isOneOf(tree.tokenSlice(t - 2), &.{ "b", "owner" })) return true;
+                continue;
+            }
             if (f.isArenaLocal(name)) return true;
         }
         return false;
@@ -260,7 +272,7 @@ const Function = struct {
         var t = tree.firstToken(local.declared);
         const last = tree.lastToken(local.declared);
         while (t <= last) : (t += 1) {
-            if (tree.tokenTag(t) == .identifier and std.mem.startsWith(u8, tree.tokenSlice(t), "ArrayList")) return true;
+            if (tree.tokenTag(t) == .identifier and isOneOf(tree.tokenSlice(t), &list_types)) return true;
         }
         return false;
     }
@@ -269,8 +281,7 @@ const Function = struct {
     /// it is named like one or is a parameter typed as one, and is no arena.
     fn isHeap(f: *Function, node: Node.Index) bool {
         const tree = f.tree;
-        // By convention `b` is a std.Build, whose allocator is an arena.
-        if (f.mentionsArena(node) or std.mem.eql(u8, tree.getNodeSource(node), "b.allocator")) return false;
+        if (f.mentionsArena(node)) return false;
         const name = switch (tree.nodeTag(node)) {
             .identifier => tree.getNodeSource(node),
             .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
@@ -298,7 +309,7 @@ const Function = struct {
             .@"try" => init = tree.nodeData(init).node,
             .@"catch" => {
                 const sides = tree.nodeData(init).node_and_node;
-                if (tree.nodeTag(sides[1]) != .@"return") return;
+                if (!leaves(tree, sides[1])) return;
                 init = sides[0];
             },
             else => return,
@@ -307,15 +318,13 @@ const Function = struct {
         const call = tree.fullCall(&buf, init) orelse return;
         const method = calledName(tree, call);
         const create = std.mem.eql(u8, method, "create");
-        const allocator = if (create or isOneOf(method, &alloc_methods))
+        const allocator = if (isAllocMethod(tree, method, call.ast.params))
             receiver(tree, call) orelse return
-        else if (isOneOf(method, &alloc_helpers))
-            // `replaceOwned` and `concat` have a type before or after it.
-            for (call.ast.params[0..@min(2, call.ast.params.len)]) |param| {
-                if (f.isHeap(param)) break param;
-            } else return
-        else
-            return;
+        else if (isOneOf(method, &alloc_helpers)) helper: {
+            const index = @intFromBool(std.mem.eql(u8, method, "replaceOwned"));
+            if (index >= call.ast.params.len) return;
+            break :helper call.ast.params[index];
+        } else return;
         if (!f.isHeap(allocator)) return;
 
         const token = decl.ast.mut_token + 1;
@@ -471,7 +480,7 @@ const Tracker = struct {
             },
             .@"try" => {
                 var buf: [1]Node.Index = undefined;
-                const call = tree.fullCall(&buf, data.node) orelse {
+                const call = tree.fullCall(&buf, ungrouped(tree, data.node)) orelse {
                     try t.visit(data.node);
                     t.exit(token);
                     return false;
@@ -494,6 +503,11 @@ const Tracker = struct {
                 const discard = std.mem.eql(u8, tree.getNodeSource(target), "_");
                 if (try t.eval(data.node_and_node[1]) and !discard) t.move();
                 return false;
+            },
+            // `x ++ y`, or a pointer packed with a tag, still holds it.
+            .array_cat, .bit_or, .add => {
+                const left = try t.eval(data.node_and_node[0]);
+                return try t.eval(data.node_and_node[1]) or left;
             },
             .assign_destructure => {
                 const full = tree.assignDestructure(node);
@@ -526,9 +540,12 @@ const Tracker = struct {
             // it to a function that may. Logging `x.len` does neither.
             .@"defer", .@"errdefer" => {
                 const before = t.moves;
+                const outer = t.deferred;
                 t.deferred = true;
                 try walk.eachChild(tree, node, t);
-                t.deferred = false;
+                t.deferred = outer;
+                // Also if it was only in a branch: `errdefer if (!moved) ...`
+                // is how code keeps track of who owns it.
                 if (t.moves != before) t.live = false;
                 return false;
             },
@@ -566,6 +583,9 @@ const Tracker = struct {
         }
         if (tree.fullIf(node)) |full| {
             try t.visit(full.ast.cond_expr);
+            const outer = t.caught;
+            defer t.caught = outer;
+            if (full.error_token) |e| t.caught = tree.tokenSlice(e);
             const else_expr = full.ast.else_expr.unwrap() orelse return t.branches(&.{full.ast.then_expr}, true);
             return t.branches(&.{ full.ast.then_expr, else_expr }, false);
         }
@@ -589,7 +609,7 @@ const Tracker = struct {
             const before = t.moves;
             if (tree.fullFor(node)) |full| for (full.ast.inputs) |input| {
                 // `for ([_][]u8{ x, y }) |s|` gives it a second name.
-                if (tree.fullArrayInit(&two, input) != null and try t.eval(input)) t.move();
+                if (isArrayLiteral(tree, input) and try t.eval(input)) t.move();
             };
             try walk.eachChild(tree, node, t);
             t.join(before);
@@ -680,7 +700,7 @@ const Tracker = struct {
         var buf: [1]Node.Index = undefined;
         var taken: Taken = .done;
         var held = false;
-        if (tree.fullCall(&buf, lhs)) |call| {
+        if (tree.fullCall(&buf, ungrouped(tree, lhs))) |call| {
             taken = try t.evalCall(call);
             held = taken == .part;
         } else held = try t.eval(lhs);
@@ -712,9 +732,16 @@ const Tracker = struct {
     fn evalBuiltin(t: *Tracker, name: []const u8, params: []const Node.Index) Allocator.Error!bool {
         const held = try t.any(params);
         if (std.mem.eql(u8, name, "@panic")) t.ended = true;
-        if (std.mem.eql(u8, name, "@call") and held) t.move();
-        // @memcpy, @memset and @memmove don't keep it; casts pass it on.
-        return held and !std.mem.startsWith(u8, name, "@mem");
+        if (std.mem.startsWith(u8, name, "@mem")) {
+            // Copies what it points at, unless it copies the pointer itself:
+            // `@memcpy(out, &[_][]u8{x})`.
+            if (held and params.len > 1 and isArrayLiteral(t.tree, params[1])) t.move();
+            return false;
+        }
+        const publishes = std.mem.startsWith(u8, name, "@atomic") or std.mem.startsWith(u8, name, "@cmpxchg");
+        if (held and (publishes or std.mem.eql(u8, name, "@call"))) t.move();
+        // Casts pass it on.
+        return held and !publishes;
     }
 
     fn isNamedIn(t: *Tracker, node: Node.Index) bool {
@@ -750,6 +777,46 @@ fn isAssertion(tree: *const Ast, call: Ast.full.Call) bool {
 fn receiver(tree: *const Ast, call: Ast.full.Call) ?Node.Index {
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
     return tree.nodeData(call.ast.fn_expr).node_and_token[0];
+}
+
+fn isAllocMethod(tree: *const Ast, name: []const u8, args: []const Node.Index) bool {
+    for (alloc_methods) |method| {
+        if (!std.mem.eql(u8, method[0], name)) continue;
+        if (args.len != method[1]) return false;
+        return switch (tree.nodeTag(args[0])) {
+            // The first argument is a type.
+            .enum_literal, .number_literal, .string_literal => false,
+            else => true,
+        };
+    }
+    return false;
+}
+
+/// Whether this handler of a failed allocation never carries on after it.
+fn leaves(tree: *const Ast, node: Node.Index) bool {
+    var buf: [2]Node.Index = undefined;
+    const last = if (tree.blockStatements(&buf, node)) |statements|
+        if (statements.len > 0) statements[statements.len - 1] else return false
+    else
+        node;
+    return switch (tree.nodeTag(last)) {
+        .@"return", .@"break", .@"continue", .unreachable_literal => true,
+        else => std.mem.eql(u8, tree.tokenSlice(tree.nodeMainToken(last)), "@panic"),
+    };
+}
+
+/// `[_]T{ ... }`, `.{ ... }` or a pointer to one.
+fn isArrayLiteral(tree: *const Ast, node: Node.Index) bool {
+    const value = if (tree.nodeTag(node) == .address_of) tree.nodeData(node).node else node;
+    var buf: [2]Node.Index = undefined;
+    return tree.fullArrayInit(&buf, value) != null;
+}
+
+/// `a` in `((a))`.
+fn ungrouped(tree: *const Ast, node: Node.Index) Node.Index {
+    var n = node;
+    while (tree.nodeTag(n) == .grouped_expression) n = tree.nodeData(n).node_and_token[0];
+    return n;
 }
 
 /// `a` or `a.b.c`.
@@ -809,6 +876,13 @@ test "missing_errdefer: an error between the allocation and its owner is reporte
         "const x = try gpa.alloc(u8, 4); list.append(gpa, x) catch |e| return e;",
         "const x = try gpa.alloc(u8, 4); list.append(gpa, x) catch return error.OutOfMemory;",
         "const x = try gpa.alloc(u8, 4); check() catch |e| return e; return x;",
+        "const x = try gpa.alloc(u8, 4); (list.append(gpa, x)) catch |e| return e;",
+        "const x = try gpa.alloc(u8, 4); try (list.append(gpa, x));",
+        "const x = gpa.alloc(u8, 4) catch { log(); return error.Bad; }; try check(); return x;",
+        "const x = gpa.alloc(u8, 4) catch @panic(\"OOM\"); try check(); return x;",
+        "const x = try gpa.alloc(u8, 4); if (check()) |_| {} else |e| return e; return x;",
+        // A copy leaves the original where it was.
+        "const x = try gpa.alloc(u8, 4); self.name = try gpa.dupe(u8, x); gpa.free(x);",
         // Reading it is no cleanup.
         "const x = try gpa.alloc(u8, 4); errdefer std.log.err(\"{d}\", .{x.len}); try check(); return x;",
         // A parser's method, not an assertion.
@@ -842,6 +916,17 @@ test "missing_errdefer: freed, handed over or arena memory is not reported" {
         "const x = try tmp_alloc.dupe(u8, input); try check(); return x;",
         "const x = try fixed.allocator().alloc(u8, 4); try check(); return x;",
         "const x = try b.allocator.dupe(u8, input); try check(); return x;",
+        "const alloc = b.allocator; const x = try alloc.dupe(u8, input); try check(); return x;",
+        "const x = try std.mem.join(arena, alloc_sep, parts); try check(); return x;",
+        "const alloc = step.owner.allocator; const x = try alloc.dupe(u8, input); try check(); return x;",
+        // Other threads can reach it.
+        "const x = try gpa.create(T); @atomicStore(?*T, &head, x, .release); try check();",
+        "const x = try gpa.create(T); _ = @cmpxchgStrong(?*T, &head, null, x, .release, .monotonic); try check();",
+        "const x = try gpa.create(T); self.tagged = @intFromPtr(x) | 1; try check();",
+        "const x = try gpa.alloc(u8, 4); @memcpy(out, &[_][]u8{x}); try check();",
+        // An ownership flag. That it could also be a mistake can't be seen.
+        "const x = try gpa.alloc(u8, 4); errdefer if (!moved) gpa.free(x); try check(); q.x = x; moved = true; try check();",
+        "const x = try gpa.create(T); errdefer { defer log(); x.giveBack(); } try check(); return x;",
         // Reachable through a part of it, a second name or its own method.
         "const x = try gpa.create(T); q.list.append(&x.node); try check();",
         "const x = try gpa.alloc(u8, 4); q.a, q.b = .{ x, 1 }; try check();",
@@ -854,6 +939,8 @@ test "missing_errdefer: freed, handed over or arena memory is not reported" {
         "const x = try gpa.alloc(u8, 4); try std.testing.expectEqual(4, x.len); gpa.free(x);",
         "const x = try gpa.alloc(u8, 4); try expectEqual(4, x.len); gpa.free(x);",
         // Not allocators.
+        "const x = try self.reg_alloc.alloc(.gpr); try check(); return x;",
+        "const x = try self.id_allocator.create(.node); try check(); return x;",
         "const x = try factory.create(T); try check(); return x;",
         "const x = try path.join(input, input); try check(); return x;",
     };
@@ -879,6 +966,7 @@ test "returns_freed: what a defer frees is reported, copies and arenas are not" 
         "var out = std.ArrayList(u8).init(arena); defer out.deinit(); return out.items;",
         // Who knows what this `deinit` frees.
         "const view: View = .{ .items = input }; defer view.deinit(gpa); return view.items;",
+        "const view: ArrayListView = .{ .items = input }; defer view.deinit(gpa); return view.items;",
         // The defer's scope is over.
         "{ const x = try gpa.alloc(u8, 4); defer gpa.free(x); } return x;",
         "defer if (failed) gpa.free(x); return x;",

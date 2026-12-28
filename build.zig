@@ -124,7 +124,8 @@ pub fn addAtlasStep(b: *std.Build, options: Options) *std.Build.Step {
 
 /// `addAtlasStep` for a package that offers the step to its own users: `b` is
 /// the user's build, which doesn't know zigatlas, and `zigatlas` the
-/// dependency as the package in between resolved it.
+/// dependency as the package in between resolved it, with `.optimize =
+/// .ReleaseSafe` (without it the tool is a slow Debug build).
 pub fn addAtlasStepFrom(b: *std.Build, zigatlas: *std.Build.Dependency, options: Options) *std.Build.Step {
     return addAtlasRun(b, zigatlas.artifact("zigatlas"), options);
 }
