@@ -48,20 +48,18 @@ fn addFixtureTests(b: *std.Build, exe: *std.Build.Step.Compile, test_step: *std.
     test_step.dependOn(&dot_root.step);
 
     // Each memory finding reaches the `--check warn` log; `@atlas allow` mutes one.
+    const leaky = b.addRunArtifact(exe);
+    leaky.setCwd(b.path("testdata/memory"));
+    leaky.addArgs(&.{ "--check", "warn", "--out" });
+    _ = leaky.addOutputDirectoryArg("atlas");
+    leaky.expectExitCode(1);
     for ([_][]const u8{
         "src/leaky.zig:6: warn: missing_errdefer",
         "src/leaky.zig:14: warn: returns_freed",
         "src/leaky.zig:19: warn: returns_stack_memory",
         "zigatlas: 3 findings at warn or above",
-    }) |line| {
-        const leaky = b.addRunArtifact(exe);
-        leaky.setCwd(b.path("testdata/memory"));
-        leaky.addArgs(&.{ "--check", "warn", "--out" });
-        _ = leaky.addOutputDirectoryArg("atlas");
-        leaky.expectExitCode(1);
-        leaky.addCheck(.{ .expect_stderr_match = line });
-        test_step.dependOn(&leaky.step);
-    }
+    }) |line| leaky.addCheck(.{ .expect_stderr_match = line });
+    test_step.dependOn(&leaky.step);
 
     // A root that doesn't exist is an error, not an empty, passing atlas.
     const missing = b.addRunArtifact(exe);
@@ -121,8 +119,14 @@ pub const Options = struct {
 /// Call it at the end of `build()`: `@import` names are read from the modules
 /// and compile steps defined so far.
 pub fn addAtlasStep(b: *std.Build, options: Options) *std.Build.Step {
-    const dep = b.dependencyFromBuildZig(@This(), .{ .optimize = .ReleaseSafe });
-    return addAtlasRun(b, dep.artifact("zigatlas"), options);
+    return addAtlasStepFrom(b, b.dependencyFromBuildZig(@This(), .{ .optimize = .ReleaseSafe }), options);
+}
+
+/// `addAtlasStep` for a package that offers the step to its own users: `b` is
+/// the user's build, which doesn't know zigatlas, and `zigatlas` the
+/// dependency as the package in between resolved it.
+pub fn addAtlasStepFrom(b: *std.Build, zigatlas: *std.Build.Dependency, options: Options) *std.Build.Step {
+    return addAtlasRun(b, zigatlas.artifact("zigatlas"), options);
 }
 
 fn addAtlasRun(b: *std.Build, exe: *std.Build.Step.Compile, options: Options) *std.Build.Step {
