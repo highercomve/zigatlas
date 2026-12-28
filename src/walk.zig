@@ -11,6 +11,8 @@ const Allocator = std.mem.Allocator;
 pub fn eachChild(tree: *const Ast, node: Node.Index, visitor: anytype) Allocator.Error!void {
     const data = tree.nodeData(node);
     switch (tree.nodeTag(node)) {
+        // Most nodes: spares them the accessors below.
+        .identifier, .number_literal, .string_literal, .enum_literal, .char_literal, .error_value, .unreachable_literal => {},
         .@"catch", .@"orelse", .equal_equal, .bang_equal, .less_than, .greater_than, .less_or_equal, .greater_or_equal => try both(data.node_and_node, visitor),
         .assign_mul, .assign_div, .assign_mod, .assign_add, .assign_sub, .assign_shl, .assign_shl_sat, .assign_shr => try both(data.node_and_node, visitor),
         .assign_bit_and, .assign_bit_xor, .assign_bit_or, .assign_mul_wrap, .assign_add_wrap, .assign_sub_wrap => try both(data.node_and_node, visitor),

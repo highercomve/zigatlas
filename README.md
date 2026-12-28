@@ -33,15 +33,16 @@ in comments set layers and mute findings you have accepted.
 | `long_function`, `complex_function`, `many_params`, `large_file` | Hotspots over the thresholds. Generic types (`fn List(T) type { return struct {...} }`) are measured as types: their methods one by one |
 | `unused_pub` | A public function whose name appears nowhere else in the project. Every `.zig` file under the build root counts (tests, tools), not only the roots. `export`/`extern` functions, module roots and std hook names (`format`, `jsonStringify`, `hash`, `eql`, …) are skipped |
 | `missing_errdefer` | `const x = try gpa.alloc(...)` (also `create`, `dupe`, `allocPrint`, ...), and a later `try` or `return error.X` can leave before `x` is freed, returned, stored or handed to another function |
-| `returns_freed` | `return x` where a `defer` in the same function frees `x` (`free`, `destroy`, `deinit`) |
+| `returns_freed` | `return x` where a `defer` of the same or an enclosing block frees `x` (`free`, `destroy`, `deinit`), or `list.items` of an `ArrayList` it frees |
 | `returns_stack_memory` | A returned pointer or slice into a local `var`, directly, through a `const` slice or through `bufPrint` |
 | `parse_error` | A file that doesn't parse, at the first error's line |
 | `unknown_layer` | An `@atlas layer` annotation naming a layer the configuration doesn't have |
 
 The three memory findings are warnings, so `--check` alone doesn't fail on
 them; `--check warn` does. Memory from an arena is never reported: an allocator
-counts as one when its name contains `arena`, when it was made from one in the
-same function, or when `Options.arenas` (`--arena NAME`) lists its name.
+counts as one when its name or type contains `arena` (or is a
+`FixedBufferAllocator`), when it was made from one in the same function, when it
+is `b.allocator` (a `std.Build`), or when `Options.arenas` (`--arena NAME`) lists its name.
 
 ## Use it in a project
 
@@ -143,8 +144,8 @@ levels deep are reported, not parsed. Requires Zig 0.16 (it parses with 0.16's
 parser, so removed syntax such as `usingnamespace` shows as a parse error).
 
 The memory findings look at one function at a time and stay quiet when they
-can't tell. They don't know an allocator parameter is an arena unless its name
-says so, don't follow a value once it has a second name or was passed to a
+can't tell. They don't know a plain `Allocator` parameter is an arena unless its
+name says so, don't follow a value once it has a second name or was passed to a
 function they don't know, and don't cover allocations assigned straight to a
 field or inside a struct literal, or the bodies of `test` blocks. No memory
 finding is not proof of no memory bug: keep testing with

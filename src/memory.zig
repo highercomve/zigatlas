@@ -28,11 +28,22 @@ pub const Lead = struct {
     /// For `missing_errdefer`, the allocator and the call that releases the memory.
     allocator: []const u8 = "",
     release: []const u8 = "",
+    /// The exit is a container call such as `append`, which takes the memory
+    /// over when it doesn't fail.
+    storing: bool = false,
+};
+
+pub const Options = struct {
+    /// Project names for arena allocators, on top of those whose name, type or
+    /// initializer says so.
+    arenas: []const []const u8 = &.{},
+    /// The program's entry point: what leaks on the way out doesn't matter.
+    is_main: bool = false,
 };
 
 /// Allocator methods whose result the caller must release.
 const alloc_methods = [_][]const u8{ "alloc", "allocSentinel", "alignedAlloc", "allocWithOptions", "dupe", "dupeZ", "dupeSentinel" };
-/// Functions that allocate their result from the allocator in the first argument.
+/// Functions that allocate their result from the allocator in one of the first two arguments.
 const alloc_helpers = [_][]const u8{ "allocPrint", "allocPrintZ", "allocPrintSentinel", "concat", "concatWithSentinel", "join", "joinZ", "replaceOwned", "toOwnedSlice", "toOwnedSliceSentinel" };
 /// Methods that end the life of the value they are called on.
 const release_methods = [_][]const u8{ "deinit", "destroy", "free", "release", "close", "unref" };
@@ -40,47 +51,50 @@ const release_methods = [_][]const u8{ "deinit", "destroy", "free", "release", "
 const store_methods = [_][]const u8{ "append", "insert", "prepend", "put", "putNoClobber" };
 /// std functions that only look at (or fill) the memory they are given.
 const borrow_methods = [_][]const u8{
-    "read",     "readAll",  "readNoEof",     "readSliceAll", "readSliceShort", "readPositionalAll",
-    "write",    "writeAll", "print",         "bufPrint",     "eql",            "startsWith",
-    "endsWith", "indexOf",  "indexOfScalar", "copyForwards", "copyBackwards",  "appendSlice",
+    "err",            "warn",              "info",          "debug",
+    "read",           "readAll",           "readNoEof",     "readSliceAll",
+    "readSliceShort", "readPositionalAll", "write",         "writeAll",
+    "print",          "bufPrint",          "eql",           "startsWith",
+    "endsWith",       "indexOf",           "indexOfScalar", "copyForwards",
+    "copyBackwards",  "appendSlice",
 };
+/// std.testing's checks, as called without `testing.` in front.
+const assertions = [_][]const u8{ "expect", "expectEqual", "expectEqualSlices", "expectEqualStrings", "expectError" };
 /// Formatting functions that return a slice of the buffer they are given.
 const buffer_printers = [_][]const u8{ "bufPrint", "bufPrintZ", "bufPrintSentinel" };
 
 /// Appends what it finds in the function `proto` with body `body` to `out`.
-/// `arenas` are project names for arena allocators, on top of those whose name
-/// or initializer says so. The tree must have parsed without errors.
-pub fn scanFunction(tmp: Allocator, tree: *const Ast, proto: Ast.full.FnProto, body: Node.Index, arenas: []const []const u8, out: *std.ArrayList(Lead)) Allocator.Error!void {
+/// The tree must have parsed without errors.
+pub fn scanFunction(tmp: Allocator, tree: *const Ast, proto: Ast.full.FnProto, body: Node.Index, options: Options, out: *std.ArrayList(Lead)) Allocator.Error!void {
     var f: Function = .{
         .tmp = tmp,
         .tree = tree,
-        .arenas = arenas,
+        .options = options,
         .out = out,
-        // Leaks on the way out of the program don't matter.
-        .is_main = std.mem.eql(u8, tree.tokenSlice(proto.name_token.?), "main"),
         // An inline function's locals live in its caller's frame.
         .is_inline = if (proto.extern_export_inline_token) |t| tree.tokenTag(t) == .keyword_inline else false,
     };
     var it = proto.iterate(tree);
     while (it.next()) |param| {
-        const name = tree.tokenSlice(param.name_token orelse continue);
+        const token = param.name_token orelse continue;
         const type_node = param.type_expr orelse continue;
         const typed = std.mem.endsWith(u8, tree.getNodeSource(type_node), "Allocator");
-        try f.locals.append(tmp, .{ .name = name, .token = param.name_token.?, .allocator = typed, .arena = f.isArenaName(name) });
+        try f.locals.put(tmp, tree.tokenSlice(token), .{ .token = token, .declared = type_node, .allocator = typed });
     }
     try f.visit(body);
 }
 
 const Local = struct {
-    name: []const u8,
     token: TokenIndex,
+    /// The declaration, or a parameter's type: says what it was made from.
+    declared: Node.Index,
     /// What `&name` and `name[a..b]` point at.
     storage: enum { other, stack_value, stack_array, stack_slice } = .other,
     /// For `stack_slice`, the variable it points into.
     target: ?Place = null,
     allocator: bool = false,
-    /// An arena, or made from one.
-    arena: bool = false,
+    /// An arena, or made from one; null until somebody asks.
+    arena: ?bool = null,
 };
 
 /// A variable in stack memory.
@@ -89,13 +103,13 @@ const Place = struct { name: []const u8, token: TokenIndex };
 const Freed = struct {
     path: []const u8,
     token: TokenIndex,
-    /// `x.deinit()` also invalidates `x.items`.
-    deinit: bool,
+    /// It is a std list, whose `deinit` also frees `.items`.
+    list: bool,
 
     fn covers(freed: Freed, path: []const u8) bool {
         if (!std.mem.startsWith(u8, path, freed.path)) return false;
         const rest = path[freed.path.len..];
-        return rest.len == 0 or (freed.deinit and std.mem.eql(u8, rest, ".items"));
+        return rest.len == 0 or (freed.list and std.mem.eql(u8, rest, ".items"));
     }
 };
 
@@ -104,11 +118,10 @@ const Freed = struct {
 const Function = struct {
     tmp: Allocator,
     tree: *const Ast,
-    arenas: []const []const u8,
+    options: Options,
     out: *std.ArrayList(Lead),
-    is_main: bool,
     is_inline: bool,
-    locals: std.ArrayList(Local) = .empty,
+    locals: std.StringArrayHashMapUnmanaged(Local) = .empty,
     freed: std.ArrayList(Freed) = .empty,
     depth: u32 = 0,
 
@@ -129,7 +142,7 @@ const Function = struct {
     }
 
     fn block(f: *Function, statements: []const Node.Index) Allocator.Error!void {
-        const locals = f.locals.items.len;
+        const locals = f.locals.count();
         const freed = f.freed.items.len;
         defer f.locals.shrinkRetainingCapacity(locals);
         defer f.freed.shrinkRetainingCapacity(freed);
@@ -146,7 +159,7 @@ const Function = struct {
     fn noteLocal(f: *Function, decl: Ast.full.VarDecl, node: Node.Index) !void {
         const tree = f.tree;
         const token = decl.ast.mut_token + 1;
-        var local: Local = .{ .name = tree.tokenSlice(token), .token = token, .arena = f.mentionsArena(node) };
+        var local: Local = .{ .token = token, .declared = node };
         const init = decl.ast.init_node.unwrap();
         if (tree.tokenTag(decl.ast.mut_token) == .keyword_var) {
             if (decl.comptime_token == null) local.storage = if (f.isArray(decl)) .stack_array else .stack_value;
@@ -156,7 +169,7 @@ const Function = struct {
             local.target = f.stackOrigin(value);
             if (local.target != null) local.storage = .stack_slice;
         }
-        try f.locals.append(f.tmp, local);
+        try f.locals.put(f.tmp, tree.tokenSlice(token), local);
     }
 
     fn isArray(f: *Function, decl: Ast.full.VarDecl) bool {
@@ -171,15 +184,11 @@ const Function = struct {
         return tree.fullArrayType(type_node) != null;
     }
 
-    fn find(f: *Function, name: []const u8) ?Local {
-        for (f.locals.items) |local| {
-            if (std.mem.eql(u8, local.name, name)) return local;
-        }
-        return null;
-    }
-
     /// The local that the value of `node` points into, when that is stack memory.
     fn stackOrigin(f: *Function, node: Node.Index) ?Place {
+        if (f.depth == max_depth) return null;
+        f.depth += 1;
+        defer f.depth -= 1;
         const tree = f.tree;
         const data = tree.nodeData(node);
         switch (tree.nodeTag(node)) {
@@ -204,16 +213,17 @@ const Function = struct {
 
     fn localWith(f: *Function, node: Node.Index, storage: @FieldType(Local, "storage")) ?Place {
         if (f.tree.nodeTag(node) != .identifier) return null;
-        const local = f.find(f.tree.getNodeSource(node)) orelse return null;
+        const name = f.tree.getNodeSource(node);
+        const local = f.locals.get(name) orelse return null;
         if (local.storage != storage) return null;
-        return local.target orelse .{ .name = local.name, .token = local.token };
+        return local.target orelse .{ .name = name, .token = local.token };
     }
 
     // ---- arenas and allocators ----------------------------------------
 
     fn isArenaName(f: *Function, name: []const u8) bool {
         if (std.ascii.indexOfIgnoreCase(name, "arena") != null) return true;
-        return std.mem.eql(u8, name, "FixedBufferAllocator") or isOneOf(name, f.arenas);
+        return std.mem.eql(u8, name, "FixedBufferAllocator") or isOneOf(name, f.options.arenas);
     }
 
     /// Whether any name in this code is an arena or a local made from one.
@@ -226,7 +236,31 @@ const Function = struct {
             const name = tree.tokenSlice(t);
             if (f.isArenaName(name)) return true;
             if (tree.tokenTag(t - 1) == .period) continue;
-            if (f.find(name)) |local| if (local.arena) return true;
+            if (f.isArenaLocal(name)) return true;
+        }
+        return false;
+    }
+
+    fn isArenaLocal(f: *Function, name: []const u8) bool {
+        const local = f.locals.getPtr(name) orelse return false;
+        if (local.arena) |known| return known;
+        if (f.depth == max_depth) return true;
+        f.depth += 1;
+        defer f.depth -= 1;
+        // Its own declaration names it as well: no arena, as far as that goes.
+        local.arena = false;
+        const arena = f.mentionsArena(local.declared);
+        local.arena = arena;
+        return arena;
+    }
+
+    fn isList(f: *Function, node: Node.Index) bool {
+        const tree = f.tree;
+        const local = f.locals.get(tree.getNodeSource(node)) orelse return false;
+        var t = tree.firstToken(local.declared);
+        const last = tree.lastToken(local.declared);
+        while (t <= last) : (t += 1) {
+            if (tree.tokenTag(t) == .identifier and std.mem.startsWith(u8, tree.tokenSlice(t), "ArrayList")) return true;
         }
         return false;
     }
@@ -235,7 +269,8 @@ const Function = struct {
     /// it is named like one or is a parameter typed as one, and is no arena.
     fn isHeap(f: *Function, node: Node.Index) bool {
         const tree = f.tree;
-        if (f.mentionsArena(node)) return false;
+        // By convention `b` is a std.Build, whose allocator is an arena.
+        if (f.mentionsArena(node) or std.mem.eql(u8, tree.getNodeSource(node), "b.allocator")) return false;
         const name = switch (tree.nodeTag(node)) {
             .identifier => tree.getNodeSource(node),
             .field_access => tree.tokenSlice(tree.nodeData(node).node_and_token[1]),
@@ -248,7 +283,7 @@ const Function = struct {
         };
         if (std.ascii.indexOfIgnoreCase(name, "alloc") != null or std.ascii.indexOfIgnoreCase(name, "gpa") != null) return true;
         if (tree.nodeTag(node) != .identifier) return false;
-        return if (f.find(name)) |local| local.allocator else false;
+        return if (f.locals.get(name)) |local| local.allocator else false;
     }
 
     // ---- the checks ---------------------------------------------------
@@ -256,7 +291,7 @@ const Function = struct {
     /// `const x = try gpa.alloc(...)` followed by a way out of the function
     /// that neither frees `x` nor has handed it over.
     fn checkAllocation(f: *Function, decl: Ast.full.VarDecl, rest: []const Node.Index) !void {
-        if (f.is_main) return;
+        if (f.options.is_main) return;
         const tree = f.tree;
         var init = decl.ast.init_node.unwrap() orelse return;
         switch (tree.nodeTag(init)) {
@@ -274,8 +309,11 @@ const Function = struct {
         const create = std.mem.eql(u8, method, "create");
         const allocator = if (create or isOneOf(method, &alloc_methods))
             receiver(tree, call) orelse return
-        else if (isOneOf(method, &alloc_helpers) and call.ast.params.len > 0)
-            call.ast.params[0]
+        else if (isOneOf(method, &alloc_helpers))
+            // `replaceOwned` and `concat` have a type before or after it.
+            for (call.ast.params[0..@min(2, call.ast.params.len)]) |param| {
+                if (f.isHeap(param)) break param;
+            } else return
         else
             return;
         if (!f.isHeap(allocator)) return;
@@ -290,6 +328,7 @@ const Function = struct {
             .other = exit,
             .allocator = tree.getNodeSource(allocator),
             .release = if (create) "destroy" else "free",
+            .storing = tracker.leaks_storing,
         });
     }
 
@@ -297,21 +336,23 @@ const Function = struct {
     fn noteFreed(f: *Function, node: Node.Index, token: TokenIndex) Allocator.Error!void {
         const tree = f.tree;
         var two: [2]Node.Index = undefined;
+        var nested: [2]Node.Index = undefined;
         if (tree.blockStatements(&two, node)) |statements| {
             // Only what always runs: a nested block may be a branch.
-            for (statements) |s| if (tree.nodeTag(s) == .call_one or tree.nodeTag(s) == .call) try f.noteFreed(s, token);
+            for (statements) |s| if (tree.blockStatements(&nested, s) == null) try f.noteFreed(s, token);
             return;
         }
         var one: [1]Node.Index = undefined;
         const call = tree.fullCall(&one, node) orelse return;
         const on = receiver(tree, call) orelse return;
-        if (f.mentionsArena(node)) return;
+        if (f.mentionsArena(on)) return;
         const method = calledName(tree, call);
         if (std.mem.eql(u8, method, "deinit")) {
-            if (isPath(tree, on)) try f.freed.append(f.tmp, .{ .path = tree.getNodeSource(on), .token = token, .deinit = true });
+            for (call.ast.params) |param| if (f.mentionsArena(param)) return;
+            if (isPath(tree, on)) try f.freed.append(f.tmp, .{ .path = tree.getNodeSource(on), .token = token, .list = f.isList(on) });
         } else if (std.mem.eql(u8, method, "free") or std.mem.eql(u8, method, "destroy")) {
             if (call.ast.params.len != 1 or !isPath(tree, call.ast.params[0])) return;
-            try f.freed.append(f.tmp, .{ .path = tree.getNodeSource(call.ast.params[0]), .token = token, .deinit = false });
+            try f.freed.append(f.tmp, .{ .path = tree.getNodeSource(call.ast.params[0]), .token = token, .list = false });
         }
     }
 
@@ -327,6 +368,14 @@ const Function = struct {
             for (init.ast.fields) |value| try f.checkReturned(value, at);
             return;
         }
+        if (tree.fullArrayInit(&buf, node)) |init| {
+            for (init.ast.elements) |value| try f.checkReturned(value, at);
+            return;
+        }
+        if (tree.fullSwitch(node)) |full| {
+            for (full.ast.cases) |case| try f.checkReturned(tree.fullSwitchCase(case).?.ast.target_expr, at);
+            return;
+        }
         if (tree.fullIf(node)) |full| {
             try f.checkReturned(full.ast.then_expr, at);
             if (full.ast.else_expr.unwrap()) |e| try f.checkReturned(e, at);
@@ -334,7 +383,7 @@ const Function = struct {
         }
         switch (tree.nodeTag(node)) {
             .grouped_expression => return f.checkReturned(tree.nodeData(node).node_and_token[0], at),
-            .@"orelse" => {
+            .@"orelse", .@"catch" => {
                 try f.checkReturned(tree.nodeData(node).node_and_node[0], at);
                 return f.checkReturned(tree.nodeData(node).node_and_node[1], at);
             },
@@ -367,6 +416,12 @@ const Tracker = struct {
     /// How often the memory was freed or handed over, on any path.
     moves: u32 = 0,
     leak: ?TokenIndex = null,
+    /// The leak is a container call that failed to take the memory.
+    leaks_storing: bool = false,
+    /// What the `catch` being followed calls the error.
+    caught: []const u8 = "err",
+    /// Inside a `defer`, where any method called on it may release it.
+    deferred: bool = false,
     depth: u32 = 0,
 
     fn firstLeak(t: *Tracker, statements: []const Node.Index) Allocator.Error!?TokenIndex {
@@ -404,29 +459,31 @@ const Tracker = struct {
         switch (tree.nodeTag(node)) {
             .identifier => return std.mem.eql(u8, tree.getNodeSource(node), t.name),
             .grouped_expression, .unwrap_optional => return t.eval(data.node_and_token[0]),
-            .address_of, .@"nosuspend" => return t.eval(data.node),
+            .address_of => {
+                const held = try t.eval(data.node);
+                // `&x.node` keeps `x` reachable, as in an intrusive list.
+                return held or t.isPartOf(data.node);
+            },
+            .@"nosuspend" => return t.eval(data.node),
             .field_access => {
                 const held = try t.eval(data.node_and_token[0]);
                 return held and std.mem.eql(u8, tree.tokenSlice(data.node_and_token[1]), "ptr");
             },
             .@"try" => {
                 var buf: [1]Node.Index = undefined;
-                if (tree.fullCall(&buf, data.node)) |call| {
-                    // A failed assertion ends the test; its leaks don't matter.
-                    if (std.mem.startsWith(u8, calledName(tree, call), "expect")) {
-                        _ = try t.evalCall(call);
-                        return false;
-                    }
-                    if (try t.evalCall(call)) {
-                        // A failed `list.append(x)` did not take `x`.
-                        t.exit(token);
-                        t.move();
-                    }
-                } else try t.visit(data.node);
-                t.exit(token);
+                const call = tree.fullCall(&buf, data.node) orelse {
+                    try t.visit(data.node);
+                    t.exit(token);
+                    return false;
+                };
+                const taken = try t.evalCall(call);
+                // A failed assertion ends the test; its leaks don't matter.
+                if (isAssertion(tree, call)) return false;
+                t.exitCall(token, taken);
                 return false;
             },
-            .@"catch", .@"orelse" => {
+            .@"catch" => return t.evalCatch(node),
+            .@"orelse" => {
                 const held = try t.eval(data.node_and_node[0]);
                 return try t.branches(&.{data.node_and_node[1]}, true) or held;
             },
@@ -438,10 +495,20 @@ const Tracker = struct {
                 if (try t.eval(data.node_and_node[1]) and !discard) t.move();
                 return false;
             },
+            .assign_destructure => {
+                const full = tree.assignDestructure(node);
+                var kept = false;
+                for (full.ast.variables) |target| {
+                    if (try t.eval(target)) t.move();
+                    if (!std.mem.eql(u8, tree.getNodeSource(target), "_")) kept = true;
+                }
+                if (try t.eval(full.ast.value_expr) and kept) t.move();
+                return false;
+            },
             .@"return" => {
                 if (data.opt_node.unwrap()) |value| {
                     if (try t.eval(value)) t.move();
-                    if (tree.nodeTag(value) == .error_value or std.mem.eql(u8, tree.getNodeSource(value), "err")) t.exit(token);
+                    if (tree.nodeTag(value) == .error_value or std.mem.eql(u8, tree.getNodeSource(value), t.caught)) t.exit(token);
                 }
                 t.ended = true;
                 return false;
@@ -455,9 +522,17 @@ const Tracker = struct {
                 t.ended = true;
                 return false;
             },
-            // Code that runs later, or not in this function: assume it takes
-            // care of the memory if it names it.
-            .@"defer", .@"errdefer", .@"comptime" => {
+            // It covers the exits after it if it releases the memory or gives
+            // it to a function that may. Logging `x.len` does neither.
+            .@"defer", .@"errdefer" => {
+                const before = t.moves;
+                t.deferred = true;
+                try walk.eachChild(tree, node, t);
+                t.deferred = false;
+                if (t.moves != before) t.live = false;
+                return false;
+            },
+            .@"comptime" => {
                 if (t.isNamedIn(node)) t.move();
                 return false;
             },
@@ -471,8 +546,9 @@ const Tracker = struct {
         var one: [1]Node.Index = undefined;
         var two: [2]Node.Index = undefined;
         if (tree.fullCall(&one, node)) |call| {
-            if (try t.evalCall(call)) t.move();
-            return false;
+            const taken = try t.evalCall(call);
+            if (taken == .stored) t.move();
+            return taken == .part;
         }
         if (tree.builtinCallParams(&two, node)) |params| return t.evalBuiltin(tree.tokenSlice(tree.nodeMainToken(node)), params);
         if (tree.fullStructInit(&two, node)) |init| return t.any(init.ast.fields);
@@ -511,6 +587,10 @@ const Tracker = struct {
         }
         if (tree.fullWhile(node) != null or tree.fullFor(node) != null) {
             const before = t.moves;
+            if (tree.fullFor(node)) |full| for (full.ast.inputs) |input| {
+                // `for ([_][]u8{ x, y }) |s|` gives it a second name.
+                if (tree.fullArrayInit(&two, input) != null and try t.eval(input)) t.move();
+            };
             try walk.eachChild(tree, node, t);
             t.join(before);
             return false;
@@ -556,18 +636,77 @@ const Tracker = struct {
         return held;
     }
 
-    /// True when the call keeps the memory if (and only if) it succeeds. Any
-    /// other call that takes it is assumed to own it from then on.
-    fn evalCall(t: *Tracker, call: Ast.full.Call) Allocator.Error!bool {
+    /// What a call did with the memory.
+    const Taken = enum {
+        /// Nothing, or it is assumed to own it from now on.
+        done,
+        /// It keeps it if, and only if, it succeeds.
+        stored,
+        /// It was a method of the memory; the result may point back at it.
+        part,
+    };
+
+    /// Any call this file doesn't know that is given the memory is assumed to
+    /// own it from then on, also if it fails.
+    fn evalCall(t: *Tracker, call: Ast.full.Call) Allocator.Error!Taken {
         const name = calledName(t.tree, call);
+        var part = false;
         if (receiver(t.tree, call)) |on| {
-            if (try t.eval(on) and isOneOf(name, &release_methods)) t.move();
+            part = try t.eval(on);
+            if (part and (t.deferred or isOneOf(name, &release_methods))) t.move();
         }
-        if (!try t.any(call.ast.params)) return false;
-        if (isOneOf(name, &borrow_methods)) return false;
-        if (isOneOf(name, &store_methods)) return true;
+        if (!try t.any(call.ast.params)) return if (part) .part else .done;
+        if (isOneOf(name, &borrow_methods)) return .done;
+        if (isOneOf(name, &store_methods)) return .stored;
         t.move();
-        return false;
+        return .done;
+    }
+
+    /// The error of a call leaves the function: the memory leaks if it is
+    /// still ours then. Without the error it is the container's.
+    fn exitCall(t: *Tracker, token: TokenIndex, taken: Taken) void {
+        const found = t.leak != null;
+        t.exit(token);
+        if (taken != .stored) return;
+        if (!found and t.leak != null) t.leaks_storing = true;
+        t.move();
+    }
+
+    /// `call() catch |e| ...`: the handler runs only if the call failed, so
+    /// what the call would have stored is still ours in there.
+    fn evalCatch(t: *Tracker, node: Node.Index) Allocator.Error!bool {
+        const tree = t.tree;
+        const lhs, const rhs = tree.nodeData(node).node_and_node;
+        var buf: [1]Node.Index = undefined;
+        var taken: Taken = .done;
+        var held = false;
+        if (tree.fullCall(&buf, lhs)) |call| {
+            taken = try t.evalCall(call);
+            held = taken == .part;
+        } else held = try t.eval(lhs);
+
+        const outer = t.caught;
+        defer t.caught = outer;
+        const pipe = tree.nodeMainToken(node) + 1;
+        if (tree.tokenTag(pipe) == .pipe) t.caught = tree.tokenSlice(pipe + 1);
+        const found = t.leak != null;
+        if (try t.branches(&.{rhs}, true)) held = true;
+        if (taken == .stored) {
+            if (!found and t.leak != null) t.leaks_storing = true;
+            t.move();
+        }
+        return held;
+    }
+
+    /// `x.a.b` or `x[1].c`: a place inside the memory.
+    fn isPartOf(t: *Tracker, node: Node.Index) bool {
+        const tree = t.tree;
+        var n = node;
+        while (true) switch (tree.nodeTag(n)) {
+            .field_access => n = tree.nodeData(n).node_and_token[0],
+            .array_access => n = tree.nodeData(n).node_and_node[0],
+            else => return tree.nodeTag(n) == .identifier and std.mem.eql(u8, tree.getNodeSource(n), t.name),
+        };
     }
 
     fn evalBuiltin(t: *Tracker, name: []const u8, params: []const Node.Index) Allocator.Error!bool {
@@ -599,6 +738,14 @@ fn calledName(tree: *const Ast, call: Ast.full.Call) []const u8 {
     };
 }
 
+/// `testing.expect(...)`, or one of its names on its own. A parser's
+/// `p.expect(.comma)` is no assertion.
+fn isAssertion(tree: *const Ast, call: Ast.full.Call) bool {
+    const name = calledName(tree, call);
+    const on = receiver(tree, call) orelse return isOneOf(name, &assertions);
+    return std.mem.startsWith(u8, name, "expect") and std.mem.endsWith(u8, tree.getNodeSource(on), "testing");
+}
+
 /// `self.gpa` in `self.gpa.alloc(...)`.
 fn receiver(tree: *const Ast, call: Ast.full.Call) ?Node.Index {
     if (tree.nodeTag(call.ast.fn_expr) != .field_access) return null;
@@ -626,13 +773,13 @@ fn expectLeads(expected: []const []const u8, body: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const source = try std.fmt.allocPrintSentinel(arena, "fn f(gpa: Allocator, ally: std.mem.Allocator, list: *List, input: []const u8) !void {{\n{s}\n}}", .{body}, 0);
+    const source = try std.fmt.allocPrintSentinel(arena, "fn f(gpa: Allocator, ally: std.mem.Allocator, fixed: *std.heap.FixedBufferAllocator, list: *List, input: []const u8) !void {{\n{s}\n}}", .{body}, 0);
     const tree = try Ast.parse(arena, source, .zig);
     try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
     var buf: [1]Node.Index = undefined;
     const node = tree.rootDecls()[0];
     var leads: std.ArrayList(Lead) = .empty;
-    try scanFunction(arena, &tree, tree.fullFnProto(&buf, node).?, tree.nodeData(node).node_and_node[1], &.{"tmp_alloc"}, &leads);
+    try scanFunction(arena, &tree, tree.fullFnProto(&buf, node).?, tree.nodeData(node).node_and_node[1], .{ .arenas = &.{"tmp_alloc"} }, &leads);
 
     var found: std.ArrayList([]const u8) = .empty;
     for (leads.items) |l| try found.append(arena, try std.fmt.allocPrint(arena, "{t} {s}", .{ l.kind, l.name }));
@@ -658,6 +805,16 @@ test "missing_errdefer: an error between the allocation and its owner is reporte
         "const x = try gpa.alloc(u8, 4); if (bad) { gpa.free(x); return error.Bad; } try check(); return x;",
         "while (more()) { const x = try gpa.alloc(u8, 4); try check(); gpa.free(x); }",
         "const x = try gpa.alloc(u8, 4); @memcpy(x, input); x[0] = try check(); return x;",
+        // Only the success of `append` takes it.
+        "const x = try gpa.alloc(u8, 4); list.append(gpa, x) catch |e| return e;",
+        "const x = try gpa.alloc(u8, 4); list.append(gpa, x) catch return error.OutOfMemory;",
+        "const x = try gpa.alloc(u8, 4); check() catch |e| return e; return x;",
+        // Reading it is no cleanup.
+        "const x = try gpa.alloc(u8, 4); errdefer std.log.err(\"{d}\", .{x.len}); try check(); return x;",
+        // A parser's method, not an assertion.
+        "const x = try gpa.create(T); x.lhs = try p.expectToken(.l_paren); return x;",
+        "const x = try gpa.create(T); x.lhs = try p.expect(.l_paren); return x;",
+        "const x = try std.mem.replaceOwned(u8, gpa, input, a, b); try check(); return x;",
     };
     for (leaks) |body| try expectLeads(&.{"missing_errdefer x"}, body);
 }
@@ -683,6 +840,19 @@ test "missing_errdefer: freed, handed over or arena memory is not reported" {
         "var state = std.heap.ArenaAllocator.init(gpa); const alloc = state.allocator(); const x = try alloc.alloc(u8, 4); try check(); return x;",
         "const x = try self.arena.dupe(u8, input); try check(); return x;",
         "const x = try tmp_alloc.dupe(u8, input); try check(); return x;",
+        "const x = try fixed.allocator().alloc(u8, 4); try check(); return x;",
+        "const x = try b.allocator.dupe(u8, input); try check(); return x;",
+        // Reachable through a part of it, a second name or its own method.
+        "const x = try gpa.create(T); q.list.append(&x.node); try check();",
+        "const x = try gpa.alloc(u8, 4); q.a, q.b = .{ x, 1 }; try check();",
+        "const x = try gpa.alloc(u8, 4); const a, const c = .{ x, 1 }; try check(); return .{ a, c };",
+        "const x = try gpa.create(T); q.setHandler(x.handler()); try check();",
+        "const x = try gpa.create(T); const h = x.handler(); q.h = h; try check();",
+        "const x = try gpa.alloc(u8, 4); for ([_][]u8{x}) |s| q.a = s; try check();",
+        "const x = try gpa.create(T); errdefer x.giveBack(); try check(); return x;",
+        "const x = try gpa.alloc(u8, 4); errdefer { log(); gpa.free(x); } try check(); return x;",
+        "const x = try gpa.alloc(u8, 4); try std.testing.expectEqual(4, x.len); gpa.free(x);",
+        "const x = try gpa.alloc(u8, 4); try expectEqual(4, x.len); gpa.free(x);",
         // Not allocators.
         "const x = try factory.create(T); try check(); return x;",
         "const x = try path.join(input, input); try check(); return x;",
@@ -694,7 +864,9 @@ test "returns_freed: what a defer frees is reported, copies and arenas are not" 
     try expectLeads(&.{"returns_freed x"}, "const x = try gpa.alloc(u8, 4); defer gpa.free(x); return x;");
     try expectLeads(&.{"returns_freed x"}, "const x = try gpa.alloc(u8, 4); defer { log(); gpa.free(x); } return x[0..2];");
     try expectLeads(&.{"returns_freed x"}, "const x = try gpa.create(T); defer gpa.destroy(x); return .{ .node = x };");
-    try expectLeads(&.{"returns_freed out.items"}, "var out: List = .empty; defer out.deinit(gpa); return out.items;");
+    try expectLeads(&.{"returns_freed out.items"}, "var out: std.ArrayList(u8) = .empty; defer out.deinit(gpa); return out.items;");
+    try expectLeads(&.{"returns_freed x"}, "const x = try gpa.alloc(u8, 4); defer { gpa.free(\n x,\n ); } return .{ x, 1 };");
+    try expectLeads(&.{"returns_freed x"}, "const x = try gpa.alloc(u8, arena_len); defer gpa.free(x); return x;");
     try expectLeads(&.{"returns_freed self.buf"}, "defer gpa.free(self.buf); if (a) return self.buf;");
 
     const fine = [_][]const u8{
@@ -703,8 +875,10 @@ test "returns_freed: what a defer frees is reported, copies and arenas are not" 
         "const x = try gpa.alloc(u8, 4); defer gpa.free(x); return gpa.dupe(u8, x);",
         "var out: List = .empty; defer out.deinit(gpa); return out.toOwnedSlice(gpa);",
         "var out: List = .empty; defer out.deinit(gpa); return out.items.len;",
-        "var out: List = .empty; defer out.deinit(arena); return out.items;",
-        "var out = List.init(arena); defer out.deinit(); return out.items;",
+        "var out: std.ArrayList(u8) = .empty; defer out.deinit(arena); return out.items;",
+        "var out = std.ArrayList(u8).init(arena); defer out.deinit(); return out.items;",
+        // Who knows what this `deinit` frees.
+        "const view: View = .{ .items = input }; defer view.deinit(gpa); return view.items;",
         // The defer's scope is over.
         "{ const x = try gpa.alloc(u8, 4); defer gpa.free(x); } return x;",
         "defer if (failed) gpa.free(x); return x;",
@@ -723,6 +897,9 @@ test "returns_stack_memory: pointers into a local var are reported, values are n
         "var x: [16]u8 = undefined; return std.fmt.bufPrint(&x, \"{d}\", .{1});",
         "var x: [16]u8 = undefined; const s = try std.fmt.bufPrint(&x, \"{d}\", .{1}); return .{ .name = s };",
         "var x: [16]u8 = undefined; return if (a) x[0..4] else input;",
+        "var x: [16]u8 = undefined; return .{ x[0..4], 1 };",
+        "var x: [16]u8 = undefined; return switch (a) { 0 => x[0..4], else => input };",
+        "var x: [16]u8 = undefined; return maybe catch x[0..4];",
     };
     for (dangling) |body| try expectLeads(&.{"returns_stack_memory x"}, body);
 
@@ -752,7 +929,13 @@ test "main and inline functions" {
     var leads: std.ArrayList(Lead) = .empty;
     for (tree.rootDecls()) |node| {
         var buf: [1]Node.Index = undefined;
-        try scanFunction(arena, &tree, tree.fullFnProto(&buf, node).?, tree.nodeData(node).node_and_node[1], &.{}, &leads);
+        try scanFunction(arena, &tree, tree.fullFnProto(&buf, node).?, tree.nodeData(node).node_and_node[1], .{ .is_main = true }, &leads);
     }
     try std.testing.expectEqual(@as(usize, 0), leads.items.len);
+}
+
+test "long chains don't overflow the stack" {
+    // The parser takes these in a loop, so nothing before us bounds them.
+    try expectLeads(&.{}, "const x = a" ++ " catch a" ** 20_000 ++ "; return a" ++ " catch a" ** 20_000 ++ ";");
+    try expectLeads(&.{}, "const x = try gpa.alloc(u8, 4); y = a" ++ " ++ a" ** 20_000 ++ "; try check(); return x;");
 }

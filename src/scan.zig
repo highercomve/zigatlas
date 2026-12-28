@@ -55,6 +55,8 @@ pub const MemoryLead = struct {
     other_line: u32,
     allocator: []const u8,
     release: []const u8,
+    /// See `memory.Lead`.
+    storing: bool,
 };
 
 /// Collects every scanned file into shared lists.
@@ -536,25 +538,29 @@ const FileScan = struct {
             .allowed = p.allowed,
         });
         try s.addBody(index, body_first, body_last, p.exclude);
-        if (p.allowed == null and tree.errors.len == 0) try s.addMemoryLeads(proto, body, s.b.functions.items[index].id);
+        if (p.allowed == null and tree.errors.len == 0) try s.addMemoryLeads(proto, body, s.b.functions.items[index]);
     }
 
-    fn addMemoryLeads(s: *FileScan, proto: Ast.full.FnProto, body: Node.Index, symbol: []const u8) !void {
+    fn addMemoryLeads(s: *FileScan, proto: Ast.full.FnProto, body: Node.Index, function: model.Function) !void {
         const arena = s.b.arena;
         var leads: std.ArrayList(memory.Lead) = .empty;
-        try memory.scanFunction(s.tmp, s.tree, proto, body, s.b.cfg.arenas, &leads);
+        try memory.scanFunction(s.tmp, s.tree, proto, body, .{
+            .arenas = s.b.cfg.arenas,
+            .is_main = function.owner.len == 0 and std.mem.eql(u8, function.name, "main"),
+        }, &leads);
         for (leads.items) |lead| {
             const line = s.lineOf(lead.at);
             if (s.allowAt(line) != null) continue;
             try s.b.memory_leads.append(arena, .{
                 .kind = lead.kind,
                 .file = s.path,
-                .symbol = symbol,
+                .symbol = function.id,
                 .name = try cleanText(arena, lead.name, field_type_max),
                 .line = line,
                 .other_line = s.lineOf(lead.other),
                 .allocator = try cleanText(arena, lead.allocator, field_type_max),
                 .release = lead.release,
+                .storing = lead.storing,
             });
         }
     }

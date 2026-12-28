@@ -56,8 +56,13 @@ pub fn memoryLeads(arena: Allocator, leads: []const scan.MemoryLead, findings: *
         locations[0] = .{ .file = lead.file, .line = lead.line, .symbol = lead.symbol };
         locations[1] = .{ .file = lead.file, .line = lead.other_line };
         const message = switch (lead.kind) {
-            .missing_errdefer => try std.fmt.allocPrint(arena, "`{s}` leaks if line {d} returns an error: nothing has freed it or taken it over by then; add `errdefer {s}.{s}({s});` after the allocation, or `@atlas allow` it if the allocator is an arena", .{ lead.name, lead.other_line, lead.allocator, lead.release, lead.name }),
-            .returns_freed => try std.fmt.allocPrint(arena, "`{s}` is returned, but the `defer` on line {d} frees it first; free it with `errdefer`, or return a copy", .{ lead.name, lead.other_line }),
+            // Never "add an errdefer" and no more: one that is still active
+            // after somebody else frees the memory frees it twice.
+            .missing_errdefer => if (lead.storing)
+                try std.fmt.allocPrint(arena, "`{s}` leaks if the call on line {d} fails, which only takes it over on success; free it when that call fails, or make room first and add it with the `AssumeCapacity` call. An `errdefer` still active after that call would free it twice", .{ lead.name, lead.other_line })
+            else
+                try std.fmt.allocPrint(arena, "`{s}` leaks if line {d} returns an error: nothing has freed it or taken it over by then. Free it on that path, e.g. `errdefer {s}.{s}({s});`, but not twice: the `errdefer` must replace other frees and go out of scope before anything else owns `{s}`. If the allocator is an arena, `@atlas allow` it", .{ lead.name, lead.other_line, lead.allocator, lead.release, lead.name, lead.name }),
+            .returns_freed => try std.fmt.allocPrint(arena, "`{s}` is returned, but the `defer` on line {d} frees it first; return a copy, or free it only on errors", .{ lead.name, lead.other_line }),
             .returns_stack_memory => try std.fmt.allocPrint(arena, "the returned value points into `{s}`, a local variable (line {d}) that is gone after the return; allocate it, or let the caller pass the buffer", .{ lead.name, lead.other_line }),
         };
         try findings.append(arena, .{
@@ -760,6 +765,33 @@ test "memory leads become warnings with both places, unless allowed" {
     try std.testing.expectEqual(@as(u32, 3), f.locations[1].line);
     try std.testing.expectEqualStrings("a.zig:pair", f.locations[0].symbol);
     try std.testing.expect(std.mem.indexOf(u8, f.message, "errdefer gpa.destroy(x);") != null);
+}
+
+test "a failing append is not answered with an errdefer to add" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var b = scan.Builder.init(arena, &.{});
+    try b.addFile("a.zig",
+        \\fn keep(gpa: Allocator, list: *List) !void {
+        \\    const x = try gpa.create(T);
+        \\    try list.append(gpa, x);
+        \\}
+        \\const Worker = struct {
+        \\    fn main(gpa: Allocator) !void {
+        \\        const x = try gpa.create(T);
+        \\        try x.start();
+        \\    }
+        \\};
+    );
+    try memoryLeads(arena, b.memory_leads.items, &b.findings);
+    try std.testing.expectEqual(@as(usize, 2), b.findings.items.len);
+    // Functions come out in source order, types first.
+    for (b.findings.items) |f| {
+        const storing = std.mem.eql(u8, f.locations[0].symbol, "a.zig:keep");
+        try std.testing.expectEqual(storing, std.mem.indexOf(u8, f.message, "AssumeCapacity") != null);
+        try std.testing.expectEqual(!storing, std.mem.indexOf(u8, f.message, "errdefer gpa.destroy(x);") != null);
+    }
 }
 
 test "parse errors are reported at their line" {
