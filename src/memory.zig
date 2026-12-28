@@ -31,12 +31,43 @@ pub const Lead = struct {
     /// The exit is a container call such as `append`, which takes the memory
     /// over when it doesn't fail.
     storing: bool = false,
+    /// The parameter `allocator` is, counted from 0, when it is one: whether
+    /// the memory can leak is then up to the callers.
+    param: ?u32 = null,
+};
+
+/// Where an argument of a call comes from, as far as arenas go.
+pub const Origin = union(enum) {
+    arena,
+    /// `std.testing.allocator`: tests look for leaks themselves.
+    testing,
+    /// The caller's own parameter, counted from 0.
+    param: u32,
+    /// `x.name()`: an arena if the functions called so return one.
+    getter: []const u8,
+    other,
+};
+
+pub const Call = struct {
+    callee: Node.Index,
+    args: []const Origin,
+};
+
+/// What `scanFunction` finds in one function.
+pub const Result = struct {
+    leads: std.ArrayList(Lead) = .empty,
+    /// Every call with an argument.
+    calls: std.ArrayList(Call) = .empty,
+    /// All it does is return an arena (`return self.arena.allocator();`).
+    returns_arena: bool = false,
 };
 
 pub const Options = struct {
     /// Project names for arena allocators, on top of those whose name, type or
     /// initializer says so.
     arenas: []const []const u8 = &.{},
+    /// Names the file gives `std.testing.allocator`.
+    testing: []const []const u8 = &.{},
     /// The program's entry point: what leaks on the way out doesn't matter.
     is_main: bool = false,
 };
@@ -72,9 +103,9 @@ const assertions = [_][]const u8{ "expect", "expectEqual", "expectEqualSlices", 
 /// Formatting functions that return a slice of the buffer they are given.
 const buffer_printers = [_][]const u8{ "bufPrint", "bufPrintZ", "bufPrintSentinel" };
 
-/// Appends what it finds in the function `proto` with body `body` to `out`.
+/// Adds what it finds in the function `proto` with body `body` to `out`.
 /// The tree must have parsed without errors.
-pub fn scanFunction(tmp: Allocator, tree: *const Ast, proto: Ast.full.FnProto, body: Node.Index, options: Options, out: *std.ArrayList(Lead)) Allocator.Error!void {
+pub fn scanFunction(tmp: Allocator, tree: *const Ast, proto: Ast.full.FnProto, body: Node.Index, options: Options, out: *Result) Allocator.Error!void {
     var f: Function = .{
         .tmp = tmp,
         .tree = tree,
@@ -84,13 +115,18 @@ pub fn scanFunction(tmp: Allocator, tree: *const Ast, proto: Ast.full.FnProto, b
         .is_inline = if (proto.extern_export_inline_token) |t| tree.tokenTag(t) == .keyword_inline else false,
     };
     var it = proto.iterate(tree);
-    while (it.next()) |param| {
+    var index: u32 = 0;
+    while (it.next()) |param| : (index += 1) {
         const token = param.name_token orelse continue;
         const type_node = param.type_expr orelse continue;
         const typed = std.mem.endsWith(u8, tree.getNodeSource(type_node), "Allocator");
-        try f.locals.put(tmp, tree.tokenSlice(token), .{ .token = token, .declared = type_node, .allocator = typed });
+        try f.locals.put(tmp, tree.tokenSlice(token), .{ .token = token, .declared = type_node, .allocator = typed, .param = index });
     }
     try f.visit(body);
+    var buf: [2]Node.Index = undefined;
+    const statements = tree.blockStatements(&buf, body) orelse return;
+    if (statements.len != 1 or tree.nodeTag(statements[0]) != .@"return") return;
+    if (tree.nodeData(statements[0]).opt_node.unwrap()) |value| out.returns_arena = f.mentionsArena(value);
 }
 
 const Local = struct {
@@ -102,6 +138,7 @@ const Local = struct {
     /// For `stack_slice`, the variable it points into.
     target: ?Place = null,
     allocator: bool = false,
+    param: ?u32 = null,
     /// An arena, or made from one; null until somebody asks.
     arena: ?bool = null,
 };
@@ -128,7 +165,7 @@ const Function = struct {
     tmp: Allocator,
     tree: *const Ast,
     options: Options,
-    out: *std.ArrayList(Lead),
+    out: *Result,
     is_inline: bool,
     locals: std.StringArrayHashMapUnmanaged(Local) = .empty,
     freed: std.ArrayList(Freed) = .empty,
@@ -145,6 +182,7 @@ const Function = struct {
             .@"comptime" => return,
             .@"defer" => try f.noteFreed(tree.nodeData(node).node, tree.nodeMainToken(node)),
             .@"return" => if (tree.nodeData(node).opt_node.unwrap()) |value| try f.checkReturned(value, tree.nodeMainToken(node)),
+            .call, .call_comma, .call_one, .call_one_comma => try f.noteCall(node),
             else => {},
         }
         try walk.eachChild(tree, node, f);
@@ -229,6 +267,42 @@ const Function = struct {
     }
 
     // ---- arenas and allocators ----------------------------------------
+
+    fn noteCall(f: *Function, node: Node.Index) !void {
+        var buf: [1]Node.Index = undefined;
+        const call = f.tree.fullCall(&buf, node).?;
+        if (call.ast.params.len == 0) return;
+        const args = try f.tmp.alloc(Origin, call.ast.params.len);
+        for (call.ast.params, args) |param, *arg| arg.* = f.origin(param);
+        try f.out.calls.append(f.tmp, .{ .callee = call.ast.fn_expr, .args = args });
+    }
+
+    fn origin(f: *Function, node: Node.Index) Origin {
+        const tree = f.tree;
+        switch (tree.nodeTag(node)) {
+            .identifier => {
+                const name = tree.getNodeSource(node);
+                if (f.mentionsArena(node)) return .arena;
+                if (isOneOf(name, f.options.testing)) return .testing;
+                const local = f.locals.get(name) orelse return .other;
+                if (local.param) |index| return .{ .param = index };
+                const decl = tree.fullVarDecl(local.declared) orelse return .other;
+                const init = decl.ast.init_node.unwrap() orelse return .other;
+                return if (isTestingAllocator(tree, init)) .testing else .other;
+            },
+            .field_access => {
+                if (isTestingAllocator(tree, node)) return .testing;
+                return if (f.mentionsArena(node)) .arena else .other;
+            },
+            .call_one, .call_one_comma => {
+                if (f.mentionsArena(node)) return .arena;
+                var buf: [1]Node.Index = undefined;
+                const call = tree.fullCall(&buf, node).?;
+                return if (call.ast.params.len == 0) .{ .getter = calledName(tree, call) } else .other;
+            },
+            else => return .other,
+        }
+    }
 
     fn isArenaName(f: *Function, name: []const u8) bool {
         if (std.ascii.indexOfIgnoreCase(name, "arena") != null) return true;
@@ -336,7 +410,7 @@ const Function = struct {
         const token = decl.ast.mut_token + 1;
         var tracker: Tracker = .{ .tree = tree, .name = tree.tokenSlice(token), .allocator = tree.getNodeSource(allocator) };
         const exit = try tracker.firstLeak(rest) orelse return;
-        try f.out.append(f.tmp, .{
+        try f.out.leads.append(f.tmp, .{
             .kind = .missing_errdefer,
             .name = tracker.name,
             .at = token,
@@ -344,6 +418,7 @@ const Function = struct {
             .allocator = tracker.allocator,
             .release = if (create) "destroy" else "free",
             .storing = tracker.leaks_storing,
+            .param = if (f.locals.get(tracker.allocator)) |local| local.param else null,
         });
     }
 
@@ -405,7 +480,7 @@ const Function = struct {
             else => {},
         }
         if (!f.is_inline) if (f.stackOrigin(node)) |place| {
-            try f.out.append(f.tmp, .{ .kind = .returns_stack_memory, .name = place.name, .at = at, .other = place.token });
+            try f.out.leads.append(f.tmp, .{ .kind = .returns_stack_memory, .name = place.name, .at = at, .other = place.token });
             return;
         };
         const base = if (tree.fullSlice(node)) |slice| slice.ast.sliced else node;
@@ -413,7 +488,7 @@ const Function = struct {
         const path = tree.getNodeSource(base);
         for (f.freed.items) |freed| {
             if (!freed.covers(path)) continue;
-            try f.out.append(f.tmp, .{ .kind = .returns_freed, .name = path, .at = at, .other = freed.token });
+            try f.out.leads.append(f.tmp, .{ .kind = .returns_freed, .name = path, .at = at, .other = freed.token });
             return;
         }
     }
@@ -879,6 +954,11 @@ fn leaves(tree: *const Ast, node: Node.Index) bool {
 }
 
 /// `[_]T{ ... }`, `.{ ... }` or a pointer to one.
+/// `testing.allocator`, `std.testing.allocator`
+pub fn isTestingAllocator(tree: *const Ast, node: Node.Index) bool {
+    return std.mem.endsWith(u8, tree.getNodeSource(node), "testing.allocator");
+}
+
 fn isArrayLiteral(tree: *const Ast, node: Node.Index) bool {
     const value = if (tree.nodeTag(node) == .address_of) tree.nodeData(node).node else node;
     var buf: [2]Node.Index = undefined;
@@ -918,11 +998,11 @@ fn expectLeads(expected: []const []const u8, body: []const u8) !void {
     try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
     var buf: [1]Node.Index = undefined;
     const node = tree.rootDecls()[0];
-    var leads: std.ArrayList(Lead) = .empty;
-    try scanFunction(arena, &tree, tree.fullFnProto(&buf, node).?, tree.nodeData(node).node_and_node[1], .{ .arenas = &.{"tmp_alloc"} }, &leads);
+    var result: Result = .{};
+    try scanFunction(arena, &tree, tree.fullFnProto(&buf, node).?, tree.nodeData(node).node_and_node[1], .{ .arenas = &.{"tmp_alloc"} }, &result);
 
     var found: std.ArrayList([]const u8) = .empty;
-    for (leads.items) |l| try found.append(arena, try std.fmt.allocPrint(arena, "{t} {s}", .{ l.kind, l.name }));
+    for (result.leads.items) |l| try found.append(arena, try std.fmt.allocPrint(arena, "{t} {s}", .{ l.kind, l.name }));
     errdefer std.debug.print("body:\n{s}\n", .{body});
     try std.testing.expectEqual(expected.len, found.items.len);
     for (expected, found.items) |e, actual| try std.testing.expectEqualStrings(e, actual);
@@ -1115,12 +1195,12 @@ test "main and inline functions" {
         \\pub fn main() !void { const x = try gpa.alloc(u8, 4); try check(); gpa.free(x); }
         \\inline fn frame() []u8 { var x: [4]u8 = undefined; return &x; }
     , .zig);
-    var leads: std.ArrayList(Lead) = .empty;
+    var result: Result = .{};
     for (tree.rootDecls()) |node| {
         var buf: [1]Node.Index = undefined;
-        try scanFunction(arena, &tree, tree.fullFnProto(&buf, node).?, tree.nodeData(node).node_and_node[1], .{ .is_main = true }, &leads);
+        try scanFunction(arena, &tree, tree.fullFnProto(&buf, node).?, tree.nodeData(node).node_and_node[1], .{ .is_main = true }, &result);
     }
-    try std.testing.expectEqual(@as(usize, 0), leads.items.len);
+    try std.testing.expectEqual(@as(usize, 0), result.leads.items.len);
 }
 
 test "long chains don't overflow the stack" {
