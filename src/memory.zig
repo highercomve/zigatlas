@@ -122,6 +122,14 @@ const Freed = struct {
     }
 };
 
+/// Ordered map of locals: `block` snapshots `count` and shrinks back to it
+/// when the scope closes, so it must keep insertion order. The std alias for
+/// the unmanaged string array hash map moved after 0.17.
+const Locals = if (@hasDecl(std, "StringArrayHashMapUnmanaged"))
+    std.StringArrayHashMapUnmanaged
+else
+    std.array_hash_map.String;
+
 /// Walks a whole body, keeping the locals and `defer`s of the open scopes. Zig
 /// has no shadowing, so a name means one thing while its scope is open.
 const Function = struct {
@@ -186,7 +194,7 @@ const Function = struct {
         if (decl.ast.type_node.unwrap()) |t| return tree.fullArrayType(t) != null;
         var init = decl.ast.init_node.unwrap() orelse return false;
         // `[_]u8{0} ** 64`
-        if (isArrayMult(tree, init)) init = tree.nodeData(init).node_and_node[0];
+        if (walk.isArrayMult(tree, init)) init = tree.nodeData(init).node_and_node[0];
         var buf: [2]Node.Index = undefined;
         const array = tree.fullArrayInit(&buf, init) orelse return false;
         const type_node = array.ast.type_expr.unwrap() orelse return false;
@@ -419,6 +427,14 @@ const Function = struct {
     }
 };
 
+/// The operands when `node` is `x ** y` or `x ++ y`, whose node tags moved
+/// between Zig versions (see `walk.isArrayMult` and `walk.isConcat`); following
+/// either side shows the memory is still held.
+fn heldByParts(tree: *const Ast, node: Node.Index) ?[2]Node.Index {
+    if (walk.isArrayMult(tree, node) or walk.isConcat(tree, node)) return tree.nodeData(node).node_and_node;
+    return null;
+}
+
 /// Follows one allocation through the statements after it, in evaluation
 /// order, to the first way out of the function that leaks it.
 const Tracker = struct {
@@ -473,19 +489,11 @@ const Tracker = struct {
         const tree = t.tree;
         const data = tree.nodeData(node);
         const token = tree.nodeMainToken(node);
-        if (isArrayMult(tree, node)) {
-            const left = try t.eval(data.node_and_node[0]);
-            return try t.eval(data.node_and_node[1]) or left;
-        }
-        // `x ++ y` still holds it; the tag was renamed after 0.17.
-        if (comptime @hasField(Node.Tag, "cat")) {
-            if (tree.nodeTag(node) == .cat) {
-                const left = try t.eval(data.node_and_node[0]);
-                return try t.eval(data.node_and_node[1]) or left;
-            }
-        } else if (tree.nodeTag(node) == .array_cat) {
-            const left = try t.eval(data.node_and_node[0]);
-            return try t.eval(data.node_and_node[1]) or left;
+        // `x ** y` and `x ++ y` still hold the memory; their node tags moved
+        // between Zig versions (see `heldByParts`).
+        if (heldByParts(tree, node)) |parts| {
+            const left = try t.eval(parts[0]);
+            return try t.eval(parts[1]) or left;
         }
         switch (tree.nodeTag(node)) {
             .identifier => return std.mem.eql(u8, tree.getNodeSource(node), t.name),
@@ -924,37 +932,12 @@ fn isOneOf(name: []const u8, names: []const []const u8) bool {
 // ---- tests ------------------------------------------------------------------
 
 /// Expects these leads (`kind name`, in order) in a function with this body.
-/// Ordered map of locals: `block` snapshots `count` and shrinks back to it
-/// when the scope closes, so it must keep insertion order. The std alias for
-/// the unmanaged string array hash map moved after 0.17.
-const Locals = if (@hasDecl(std, "StringArrayHashMapUnmanaged"))
-    std.StringArrayHashMapUnmanaged
-else
-    std.array_hash_map.String;
-
-/// `x ** y`: 0.16 gives it its own tag, newer versions parse it as a plain
-/// `*` whose main token is the second of two consecutive asterisks.
-fn isArrayMult(tree: *const Ast, node: Node.Index) bool {
-    if (comptime @hasField(Node.Tag, "array_mult")) return tree.nodeTag(node) == .array_mult;
-    if (tree.nodeTag(node) != .mul) return false;
-    const t = tree.nodeMainToken(node);
-    return t > 0 and tree.tokenTag(t - 1) == .asterisk;
-}
-
-fn parseForTest(gpa: Allocator, source: [:0]const u8) Allocator.Error!Ast {
-    if (comptime @hasDecl(Ast, "ParseOptions")) {
-        return Ast.parse(gpa, source, .{ .recover = true, .mode = .zig });
-    } else {
-        return Ast.parse(gpa, source, .zig);
-    }
-}
-
 fn expectLeads(expected: []const []const u8, body: []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const source = try std.fmt.allocPrintSentinel(arena, "fn f(gpa: Allocator, ally: std.mem.Allocator, fixed: *std.heap.FixedBufferAllocator, list: *List, input: []const u8) !void {{\n{s}\n}}", .{body}, 0);
-    const tree = try parseForTest(arena, source);
+    const tree = try walk.parseAst(arena, source);
     try std.testing.expectEqual(@as(usize, 0), tree.errors.len);
     var buf: [1]Node.Index = undefined;
     const node = tree.rootDecls()[0];
@@ -1152,7 +1135,7 @@ test "main and inline functions" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const tree = try parseForTest(arena,
+    const tree = try walk.parseAst(arena,
         \\pub fn main() !void { const x = try gpa.alloc(u8, 4); try check(); gpa.free(x); }
         \\inline fn frame() []u8 { var x: [4]u8 = undefined; return &x; }
     );

@@ -1,27 +1,47 @@
-//! Visits the direct children of a syntax node. std.zig.Ast has accessors per
-//! node kind but no generic walk; analyses that follow a function body need one.
+//! std.zig.Ast utilities that std itself lacks: a generic walk over a node's
+//! direct children, and a version-proof wrapper around `Ast.parse`.
 const std = @import("std");
 const Ast = std.zig.Ast;
 const Node = Ast.Node;
 const Allocator = std.mem.Allocator;
+
+/// Parses with error recovery. The options type moved after 0.16: the mode
+/// became a struct field instead of the last argument.
+pub fn parseAst(gpa: Allocator, source: [:0]const u8) Allocator.Error!Ast {
+    if (comptime @hasDecl(Ast, "ParseOptions")) {
+        return Ast.parse(gpa, source, .{ .recover = true, .mode = .zig });
+    } else {
+        return Ast.parse(gpa, source, .zig);
+    }
+}
+
+/// `x ** y`: 0.16 gives it its own tag, newer versions parse it as a plain
+/// `*` whose main token is the second of two consecutive asterisks.
+pub fn isArrayMult(tree: *const Ast, node: Node.Index) bool {
+    if (comptime @hasField(Node.Tag, "array_mult")) return tree.nodeTag(node) == .array_mult;
+    if (tree.nodeTag(node) != .mul) return false;
+    const t = tree.nodeMainToken(node);
+    return t > 0 and tree.tokenTag(t - 1) == .asterisk;
+}
+
+/// `x ++ y`: the tag was renamed after 0.17.
+pub fn isConcat(tree: *const Ast, node: Node.Index) bool {
+    if (comptime @hasField(Node.Tag, "cat")) return tree.nodeTag(node) == .cat;
+    return tree.nodeTag(node) == .array_cat;
+}
 
 /// Calls `visitor.visit(child)` for each child expression or statement of
 /// `node`, in evaluation order. Type expressions, nested containers and
 /// function prototypes are not entered: they run no code of this function.
 pub fn eachChild(tree: *const Ast, node: Node.Index, visitor: anytype) Allocator.Error!void {
     const data = tree.nodeData(node);
-    const tag = tree.nodeTag(node);
-    // `x ** y` had its own tag in 0.16 (newer parses it as a plain `*`, which
-    // the switch below already visits), and `x ++ y` was renamed `cat` after
-    // 0.17. Both sides run, like every other binary operator.
-    if (comptime @hasField(Node.Tag, "array_mult")) {
-        if (tag == .array_mult) return both(data.node_and_node, visitor);
-    }
-    if (comptime @hasField(Node.Tag, "cat")) {
-        if (tag == .cat) return both(data.node_and_node, visitor);
-    } else if (tag == .array_cat) {
+    // `x ** y` and `x ++ y` are binary operators whose tags moved between
+    // versions (see `isArrayMult` and `isConcat`); both sides run, like the
+    // other binary operators in the switch below.
+    if (isArrayMult(tree, node) or isConcat(tree, node)) {
         return both(data.node_and_node, visitor);
     }
+    const tag = tree.nodeTag(node);
     switch (tag) {
         // Most nodes: spares them the accessors below.
         .identifier, .number_literal, .string_literal, .enum_literal, .char_literal, .error_value, .unreachable_literal => {},

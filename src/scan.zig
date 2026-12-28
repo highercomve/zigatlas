@@ -9,6 +9,7 @@ const Node = Ast.Node;
 const TokenIndex = Ast.TokenIndex;
 const model = @import("model.zig");
 const memory = @import("memory.zig");
+const walk = @import("walk.zig");
 const Config = @import("config.zig").Config;
 
 /// Bracket nesting deeper than this is reported, not parsed.
@@ -1476,7 +1477,7 @@ fn noteValueName(b: *Builder, name: []const u8, prev: std.zig.Token.Tag, next: s
 /// expression, beyond what the default stack holds for extreme sources.
 fn parseSource(gpa: Allocator, source: [:0]const u8) Allocator.Error!Ast {
     if (comptime builtin.single_threaded) {
-        return parseInProcess(gpa, source);
+        return walk.parseAst(gpa, source);
     } else {
         const Worker = struct {
             gpa: Allocator,
@@ -1484,22 +1485,14 @@ fn parseSource(gpa: Allocator, source: [:0]const u8) Allocator.Error!Ast {
             result: ?Allocator.Error!Ast = null,
 
             fn run(w: *@This()) void {
-                w.result = parseInProcess(w.gpa, w.source);
+                w.result = walk.parseAst(w.gpa, w.source);
             }
         };
         var worker: Worker = .{ .gpa = gpa, .source = source };
         const thread = std.Thread.spawn(.{ .stack_size = parse_stack_size }, Worker.run, .{&worker}) catch
-            return parseInProcess(gpa, source);
+            return walk.parseAst(gpa, source);
         thread.join();
         return worker.result.?;
-    }
-}
-
-fn parseInProcess(gpa: Allocator, source: [:0]const u8) Allocator.Error!Ast {
-    if (comptime @hasDecl(Ast, "ParseOptions")) {
-        return Ast.parse(gpa, source, .{ .recover = true, .mode = .zig });
-    } else {
-        return Ast.parse(gpa, source, .zig);
     }
 }
 
